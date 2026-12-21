@@ -1,0 +1,326 @@
+#include "GPhysics.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <type_traits>
+
+namespace {
+using namespace GPhysics;
+constexpr float StepTime = 1.f / 60;
+constexpr double PointTolerance = 0.0001; // Metres.
+constexpr double LandingTolerance = 0.002;
+
+static_assert(std::is_same_v<decltype(BodyState{}.Transform.Position), WorldPoint>);
+static_assert(std::is_same_v<decltype(Shape{}.LocalPose.Position), Vector3>);
+static_assert(std::is_same_v<decltype(Contact{}.Points)::value_type, WorldPoint>);
+static_assert(std::is_same_v<decltype(RayHit{}.Position), WorldPoint>);
+static_assert(std::is_same_v<decltype(WorldPoint{}.X), double>);
+static_assert(std::is_same_v<decltype(RayHit{}.Distance), double>);
+static_assert(std::is_same_v<decltype(RayHit{}.Fraction), double>);
+
+void Check(bool ok, const std::string& message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+
+void Near(double actual, double expected, double tolerance, const char* measurement) {
+    if (!(std::abs(actual - expected) <= tolerance)) {
+        std::ostringstream detail;
+        detail << std::setprecision(15) << measurement << " measured " << actual
+               << ", expected " << expected << " +/- " << tolerance;
+        throw std::runtime_error(detail.str());
+    }
+}
+
+WorldPoint Offset(WorldPoint origin, double x, double y, double z) {
+    return {origin.X + x, origin.Y + y, origin.Z + z};
+}
+
+double Distance(WorldPoint a, WorldPoint b) {
+    return std::hypot(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+}
+
+struct Fixture {
+    World world;
+    std::string error;
+    std::vector<Contact> events;
+
+    Fixture() {
+        Check(world.Initialize(error), error);
+        world.SetGravity({});
+    }
+    void Put(const BodySettings& body) { Check(world.PutBody(body, error), error); }
+    void Step() { Check(world.Step(StepTime, events, error), error); }
+    BodyState State(uint64_t key) const {
+        BodyState state;
+        Check(world.GetBodyState(key, state), "Body state missing");
+        return state;
+    }
+};
+
+BodySettings Body(uint64_t key, MotionType motion, WorldPoint at) {
+    BodySettings body;
+    body.Key = key;
+    body.Motion = motion;
+    body.Transform.Position = at;
+    body.LinearDamping = 0;
+    Shape shape;
+    shape.Collider = key;
+    body.Shapes = {shape};
+    return body;
+}
+
+void CheckMotion(WorldPoint origin) {
+    Fixture fixture;
+    const auto start = Offset(origin, 0.1255, -0.2495, 0.3755);
+    auto dynamic = Body(1, MotionType::Dynamic, start);
+    dynamic.AllowSleeping = false;
+    fixture.Put(dynamic);
+    const double creationError = Distance(fixture.State(1).Transform.Position, start);
+    auto pose = dynamic.Transform;
+    pose.Position = Offset(start, 0.0005, -0.0005, 0.0005);
+    Check(fixture.world.SetPose(1, pose, false, StepTime), "Dynamic SetPose failed");
+    const auto positionBeforeFailure = fixture.State(1).Transform.Position;
+    const double teleportError = Distance(positionBeforeFailure, pose.Position);
+
+    const auto checkPreservedBody = [&](const std::string& operation) {
+        Check(fixture.State(dynamic.Key).Transform.Position == positionBeforeFailure,
+              operation + " changed the body's position");
+        RayHit hit;
+        const auto rayOrigin = Offset(pose.Position, 0, 1.5, 0);
+        Check(fixture.world.Raycast(rayOrigin, {0, -2, 0}, ~0u, false, hit) &&
+                  hit.Collider == dynamic.Shapes.front().Collider,
+              operation + " lost the original collider");
+        Near(hit.Distance, 1, PointTolerance, "Preserved box ray distance");
+        Near(Distance(hit.Position, Offset(pose.Position, 0, 0.5, 0)), 0, PointTolerance,
+             "Preserved box ray position");
+    };
+    auto replacement = dynamic;
+    replacement.Shapes.front().Collider = 99;
+    replacement.Transform.Position.X = std::numeric_limits<double>::infinity();
+    Check(!fixture.world.PutBody(replacement, fixture.error) && !fixture.error.empty(),
+          "Non-finite replacement position was accepted or returned no error");
+    checkPreservedBody("Rejected PutBody");
+    auto invalidPose = pose;
+    invalidPose.Position.Z = std::numeric_limits<double>::quiet_NaN();
+    Check(!fixture.world.SetPose(dynamic.Key, invalidPose, false, StepTime),
+          "Non-finite SetPose position was accepted");
+    checkPreservedBody("Rejected SetPose");
+
+    // Each endpoint is about half a millimetre farther along each axis. Compute it from
+    // the submitted velocity and fixed time, independently of previous solver output.
+    const Vector3 velocity{0.03f, -0.03f, 0.03f};
+    Check(fixture.world.SetVelocity(1, velocity, {}), "Dynamic SetVelocity failed");
+    double dynamicError = 0;
+    for (unsigned frame = 1; frame <= 20; ++frame) {
+        fixture.Step();
+        const double time = static_cast<double>(StepTime) * frame;
+        const auto expected = Offset(pose.Position, velocity.X * time, velocity.Y * time, velocity.Z * time);
+        const double error = Distance(fixture.State(1).Transform.Position, expected);
+        Near(error, 0, PointTolerance, "Dynamic endpoint error");
+        dynamicError = std::max(dynamicError, error);
+    }
+
+    auto kinematic = Body(2, MotionType::Kinematic, Offset(start, 3, 4, 5));
+    fixture.Put(kinematic);
+    auto target = kinematic.Transform;
+    target.Position = Offset(target.Position, -0.0005, 0.0005, 0.0005);
+    Check(fixture.world.SetPose(2, target, true, StepTime), "Kinematic target rejected");
+    fixture.Step();
+    const double kinematicError = Distance(fixture.State(2).Transform.Position, target.Position);
+    std::cout << "  motion error (m): creation " << creationError << ", teleport " << teleportError
+              << ", dynamic endpoints max " << dynamicError << ", kinematic " << kinematicError << '\n';
+    Near(creationError, 0, PointTolerance, "Created dynamic position error");
+    Near(teleportError, 0, PointTolerance, "Half-millimetre teleport error");
+    Near(kinematicError, 0, PointTolerance, "Kinematic endpoint error");
+}
+
+void CheckCompound(WorldPoint origin) {
+    Fixture fixture;
+    const auto anchor = Offset(origin, -0.1255, 0.2495, -0.3755);
+    auto compound = Body(10, MotionType::Static, anchor);
+    compound.Shapes[0].HalfExtents = {0.25f, 0.125f, 0.375f};
+    compound.Shapes[0].LocalPose.Position = {-1.75f, -0.25f, 1.5f};
+    Shape second = compound.Shapes.front();
+    second.Collider = 11;
+    second.LocalPose.Position = {5.125f, 1.375f, -2.25f};
+    compound.Shapes.push_back(second);
+    fixture.Put(compound);
+    double maxError = 0;
+    for (const auto& leaf : compound.Shapes) {
+        const auto local = leaf.LocalPose.Position;
+        const auto surface = Offset(anchor, local.X, static_cast<double>(local.Y) + leaf.HalfExtents.Y, local.Z);
+        const auto from = Offset(surface, 0, 1.1255, 0);
+        RayHit hit;
+        Check(fixture.world.Raycast(from, {0, -2, 0}, ~0u, false, hit) && hit.Collider == leaf.Collider,
+              "Short ray missed the expected off-centre compound leaf");
+        const double error = Distance(hit.Position, surface);
+        Near(error, 0, PointTolerance, "Compound ray world point error");
+        Near(hit.Distance, 1.1255, PointTolerance, "Compound ray distance");
+        Near(hit.Fraction * 2, 1.1255, PointTolerance, "Compound ray fraction in metres");
+        maxError = std::max(maxError, error);
+    }
+    std::cout << "  compound short-ray max point error (m): " << maxError << '\n';
+}
+
+struct Landing {
+    double height = 0, penetration = 0;
+};
+
+Landing DropCapsule(WorldPoint origin) {
+    Fixture fixture;
+    fixture.world.SetGravity({0, -9.81f, 0});
+    const auto surface = Offset(origin, 0.1255, -0.2495, 0.3755);
+    auto floor = Body(1, MotionType::Static, Offset(surface, 0, -1, 0));
+    floor.Shapes.front().HalfExtents = {6, 1, 6};
+    fixture.Put(floor);
+    auto capsule = Body(2, MotionType::Dynamic, Offset(surface, 0, 100, 0));
+    auto& shape = capsule.Shapes.front();
+    shape.Type = ShapeType::Capsule;
+    shape.Radius = 0.25f;
+    shape.HalfHeight = 0.5f;
+    capsule.AllowedDOFs = 7; // Leave translation free and keep the capsule upright.
+    fixture.Put(capsule);
+    const double extent = static_cast<double>(shape.HalfHeight) + shape.Radius;
+    double peakPenetration = 0;
+    unsigned enters = 0, exits = 0;
+    Landing rest;
+    for (unsigned frame = 1; frame <= 600; ++frame) {
+        fixture.Step();
+        for (const auto& event : fixture.events) {
+            Check(!event.Trigger && event.FirstCollider == 1 && event.SecondCollider == 2,
+                  "Unexpected landing contact");
+            enters += event.State == Contact::Phase::Enter;
+            exits += event.State == Contact::Phase::Exit;
+        }
+        const auto state = fixture.State(2);
+        const double height = state.Transform.Position.Y - surface.Y;
+        const double penetration = std::max(0.0, extent - height);
+        peakPenetration = std::max(peakPenetration, penetration);
+        if (frame >= 541) {
+            Check(!state.Active && std::abs(state.LinearVelocity.Y) < 1e-5, "Capsule did not settle/sleep");
+            if (frame == 541)
+                rest = {height, penetration};
+            Near(height, rest.height, PointTolerance, "Sleeping capsule height variation");
+        }
+    }
+    // Absolute geometry guards against tunnelling at every offset alike; the solver allows resting slop.
+    Near(rest.height, extent, 0.025, "Resting height vs capsule geometry");
+    Check(enters >= 1 && enters == exits + 1, "Sleeping capsule lost its floor contact");
+    Check(fixture.world.AddForce(2, {0, 3, 0}, true), "Wake impulse rejected");
+    fixture.Step();
+    const auto awake = fixture.State(2);
+    const double rise = (awake.Transform.Position.Y - surface.Y) - rest.height;
+    Check(awake.Active && rise > 0.02 && awake.LinearVelocity.Y > 2, "Impulse failed to wake and move capsule");
+    std::cout << "  100 m drop, 600 steps (m): rest height " << rest.height
+              << ", rest penetration " << rest.penetration << ", peak penetration " << peakPenetration
+              << ", wake rise " << rise << ", collision Enter/Exit " << enters << '/' << exits << '\n';
+    return rest;
+}
+
+void CheckContactPoints(WorldPoint origin, bool isTrigger) {
+    Fixture fixture;
+    const auto anchor = Offset(origin, -0.1255, 0.2495, -0.3755);
+    auto fixed = Body(1, MotionType::Static, anchor);
+    fixed.Shapes.front().Type = ShapeType::Sphere;
+    fixed.Shapes.front().Radius = 0.5f;
+    fixed.Shapes.front().Trigger = isTrigger;
+    fixture.Put(fixed);
+    auto probe = Body(2, MotionType::Dynamic, Offset(anchor, 0, 2, 0));
+    probe.Shapes.front().Type = ShapeType::Sphere;
+    probe.Shapes.front().Radius = 0.25f;
+    fixture.Put(probe);
+    fixture.Step();
+    Check(fixture.events.empty(), "Disjoint spheres generated a contact");
+    auto inside = probe.Transform;
+    inside.Position = Offset(anchor, 0, 0.74, 0);
+    Check(fixture.world.SetPose(2, inside, false, StepTime), "Could not overlap probe with fixed sphere");
+    const auto surfaceA = Offset(anchor, 0, 0.5, 0);
+    const auto surfaceB = Offset(inside.Position, 0, -0.25, 0);
+    unsigned enters = 0, exits = 0, points = 0;
+    double maxError = 0;
+    for (unsigned frame = 0; frame < 6; ++frame) {
+        if (frame == 3)
+            Check(fixture.world.SetPose(2, probe.Transform, false, StepTime), "Could not separate sphere pair");
+        fixture.Step();
+        for (const auto& event : fixture.events) {
+            Check(event.Trigger == isTrigger && event.FirstCollider == 1 && event.SecondCollider == 2,
+                  "Wrong sphere contact pair");
+            if (event.State == Contact::Phase::Enter) {
+                Check(frame < 3, "Late sphere Enter");
+                ++enters;
+                for (WorldPoint point : event.Points) {
+                    // Either sphere may be the manifold's first body.
+                    const double error = std::min(Distance(point, surfaceA), Distance(point, surfaceB));
+                    Near(error, 0, PointTolerance, "Sphere contact world point error");
+                    maxError = std::max(maxError, error);
+                    ++points;
+                }
+            } else if (event.State == Contact::Phase::Exit) {
+                Check(frame >= 3, "Premature sphere Exit");
+                ++exits;
+            }
+        }
+    }
+    Check(enters == 1 && exits == 1 && points > 0, "Sphere Enter/Exit or contact points missing");
+    std::cout << (isTrigger ? "  trigger" : "  collision") << " Enter/Exit " << enters << '/' << exits
+              << ", contact points " << points << ", max point error (m) " << maxError << '\n';
+}
+
+void CheckCcd(WorldPoint origin) {
+    Fixture fixture;
+    const auto centre = Offset(origin, 0.1255, -0.2495, 0.3755);
+    auto wall = Body(1, MotionType::Static, centre);
+    wall.Shapes.front().HalfExtents = {0.025f, 2, 2};
+    fixture.Put(wall);
+    auto projectile = Body(2, MotionType::Dynamic, Offset(centre, -2, 0, 0));
+    projectile.Shapes.front().Type = ShapeType::Sphere;
+    projectile.Shapes.front().Radius = 0.1f;
+    projectile.LinearVelocity = {240, 0, 0}; // Unobstructed travel is four metres in one step.
+    projectile.Continuous = true;
+    fixture.Put(projectile);
+    double endpoint = 0;
+    for (int i = 0; i < 5; ++i) {
+        fixture.Step();
+        endpoint = fixture.State(2).Transform.Position.X - centre.X;
+        Check(endpoint > -0.25 && endpoint < -0.025, "CCD failed to stop the projectile on the wall's near side");
+    }
+    std::cout << "  CCD projectile centre relative to 50 mm wall (m): " << endpoint << '\n';
+}
+} // namespace
+
+int main() {
+    constexpr std::array<WorldPoint, 7> offsets{{
+        {}, {10000, 0, 0}, {100000, 0, 0}, {-10000, 0, 0}, {-100000, 0, 0},
+        {10000, -10000, 10000}, {-100000, 100000, -100000}
+    }};
+    try {
+        std::cout << std::setprecision(12);
+        Landing baseline;
+        for (std::size_t i = 0; i < offsets.size(); ++i) {
+            const auto origin = offsets[i];
+            std::cout << "World offset (m): (" << origin.X << ", " << origin.Y << ", " << origin.Z << ")\n";
+            CheckMotion(origin);
+            CheckCompound(origin);
+            CheckContactPoints(origin, false);
+            CheckContactPoints(origin, true);
+            CheckCcd(origin);
+            const auto rest = DropCapsule(origin);
+            if (i == 0)
+                baseline = rest;
+            std::cout << "  vs origin (m): height delta " << rest.height - baseline.height
+                      << ", penetration delta " << rest.penetration - baseline.penetration << '\n';
+            Near(rest.height, baseline.height, LandingTolerance, "Resting height vs origin");
+            Near(rest.penetration, baseline.penetration, LandingTolerance, "Resting penetration vs origin");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL " << error.what() << '\n';
+        return 1;
+    }
+}
