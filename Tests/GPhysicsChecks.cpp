@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -35,7 +35,7 @@ void Materials() {
 void World() {
     std::string error;
     GPhysics::World world;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     GPhysics::BodySettings ground;
     ground.Key = 1;
     ground.Transform.Position = {0, -0.5f, 0};
@@ -88,7 +88,7 @@ void World() {
           "Finite large friction produced a NaN/Inf simulation state");
 }
 void QueryExclusions() {
-    std::string error;GPhysics::World world;Check(world.Initialize(error),error);
+    std::string error;GPhysics::World world;Check(world.Initialize(error, nullptr, TestBackend),error);
     GPhysics::BodySettings compound;compound.Key=1;compound.Motion=GPhysics::MotionType::Dynamic;
     GPhysics::Shape first;first.Collider=10;first.Layer=3;first.LocalPose.Position={0,3,0};
     GPhysics::Shape second=first;second.Collider=11;second.LocalPose.Position={0,1,0};compound.Shapes={first,second};
@@ -108,7 +108,7 @@ void QueryExclusions() {
 void DormantContactReplacement() {
     std::string error;
     GPhysics::World world;
-    Check(world.Initialize(error),error);
+    Check(world.Initialize(error, nullptr, TestBackend),error);
     GPhysics::BodySettings ground;
     ground.Key=1;
     ground.Transform.Position={0,-.5f,0};
@@ -147,7 +147,7 @@ void DormantContactReplacement() {
     Check(enters==1&&exits==1,"Replacing a dormant body retained the old contact or repeated its Exit");
 }
 void FreezeAll() {
-    std::string error;GPhysics::World world;Check(world.Initialize(error),error);
+    std::string error;GPhysics::World world;Check(world.Initialize(error, nullptr, TestBackend),error);
     GPhysics::BodySettings frozen;frozen.Key=1;frozen.Motion=GPhysics::MotionType::Dynamic;
     frozen.AllowedDOFs=0;frozen.Transform.Position={0,3,0};frozen.LinearVelocity={10,20,30};
     frozen.AngularVelocity={1,2,3};GPhysics::Shape shape;shape.Collider=1;frozen.Shapes={shape};
@@ -186,7 +186,7 @@ int main() {
         QueryExclusions();
         DormantContactReplacement();
         FreezeAll();
-        std::cout << "PASS material combine priority/numeric limits and actual Jolt friction simulation\n";
+        std::cout << "PASS material combine priority/numeric limits and actual friction simulation\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "FAIL " << error.what() << '\n';

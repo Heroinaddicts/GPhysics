@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -61,7 +61,7 @@ void Reject(const World &world, Vector3d delta) {
 void GroundAndWall(double anchor) {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     Put(world, 1, {anchor, 1, -anchor}, {Capsule(11)}, MotionType::Kinematic);
     Put(world, 2, {anchor, -.5, -anchor}, {Box(21, {16, .5f, 16})});
     Expect(world, {4, 0, 0}, 1, "tangent at rest");
@@ -84,7 +84,7 @@ void GroundAndWall(double anchor) {
 void CompoundFilters() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     auto solid = Box(0x100000011ULL, {.25f, .2f, .1f}, {.5f, 0, 0});
     solid.Layer = 31;
     solid.Mask = 1u << 3;
@@ -124,7 +124,7 @@ void CompoundFilters() {
 void LivePose() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     world.SetGravity({});
     Put(world, 1, {}, {Capsule(11)}, MotionType::Dynamic);
     Put(world, 2, {2, 0, 0}, {Box(21, {.001f, 2, 2})});
@@ -148,7 +148,7 @@ void LivePose() {
 void TangentMotion() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     Put(world, 2, {0, -.5, 0}, {Box(21, {100, .5f, 100})});
     for (const Shape &shape : {Capsule(11), Box(12, {.3f, 1.f, .3f})}) {
         Put(world, 1, {}, {shape}, MotionType::Dynamic);
@@ -173,7 +173,7 @@ void TangentMotion() {
 void UprightCapsuleOnSlope() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     auto capsule = Capsule(11);
     capsule.Radius = .125f;
     capsule.HalfHeight = .375f;
@@ -207,7 +207,7 @@ void UprightCapsuleOnSlope() {
 void RotationsAndMeshes() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     Put(world, 1, {}, {Box(11, {1, .1f, .25f})}, MotionType::Kinematic);
     Put(world, 2, {0, 0, -4}, {Box(21, {3, 2, .02f})});
     const float half = std::sqrt(.5f);
@@ -227,6 +227,15 @@ void RotationsAndMeshes() {
     Expect(world, {1, -4, -1}, .4, "sphere vs triangle surface", .0001);
     Put(world, 1, {-.02, -1.003, 0}, {Capsule(13)}, MotionType::Dynamic);
     Expect(world, {2, 0, 0}, 1, "tangent across a triangle seam");
+    auto corner = plane;
+    corner.Vertices.insert(corner.Vertices.end(), {{1, 0, -4}, {1, 0, 4}, {1, 3, 4}, {1, 3, -4}});
+    corner.Indices.insert(corner.Indices.end(), {4, 5, 6, 4, 6, 7});
+    Shape cornerShape = mesh;
+    cornerShape.Mesh = &corner;
+    cornerShape.GeometryRevision = 2;
+    Put(world, 2, {0, -2, 0}, {cornerShape});
+    Expect(world, {2, 0, 0}, .31, "tangent floor hid a wall on the same mesh", .0001);
+    Put(world, 2, {0, -2, 0}, {mesh});
     MeshGeometry hull{{{-1, -1, -1}, {1, -1, -1}, {0, -1, 1}, {0, 1, 0}},
                       {0, 1, 2, 0, 3, 1, 1, 3, 2, 2, 3, 0}};
     Shape convex = mesh;
@@ -235,6 +244,12 @@ void RotationsAndMeshes() {
     convex.Mesh = &hull;
     Put(world, 1, {}, {convex}, MotionType::Dynamic);
     Expect(world, {0, -4, 0}, .25, "convex hull vs triangle surface", .0001);
+    Put(world, 2, {0, -2, 0}, {cornerShape});
+    Put(world, 1, {-1.02, -1.003, 0}, {convex}, MotionType::Dynamic);
+    // The rightmost vertex sits 3 mm below the bottom edge of the wall.
+    // The hull's sloping edge recedes 1.5 mm at the actual impact height.
+    Expect(world, {2, 0, 0}, (1.02 + .0015) / 2,
+           "convex floor tangent hid a wall on the same mesh", .0001);
     world.RemoveBody(2);
     Put(world, 1, {}, {mesh}, MotionType::Kinematic);
     Reject(world, {0, 1, 0});
@@ -244,7 +259,7 @@ void InvalidInputs() {
     World world;
     std::string error;
     Reject(world, {1, 0, 0});
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     Reject(world, {1, 0, 0});
     Put(world, 1, {}, {}, MotionType::Dynamic);
     Reject(world, {1, 0, 0});
@@ -253,7 +268,10 @@ void InvalidInputs() {
     Put(world, 1, {}, {sensor});
     Reject(world, {1, 0, 0});
     Put(world, 1, {}, {Capsule(12)}, MotionType::Kinematic);
-    Reject(world, {0, std::numeric_limits<double>::quiet_NaN(), 0});
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    Reject(world, {nan, 0, 0});
+    Reject(world, {0, nan, 0});
+    Reject(world, {0, 0, nan});
     Reject(world, {std::numeric_limits<double>::max(), 0, 0});
     Expect(world, {}, 1, "zero translation");
     world.RemoveBody(1);

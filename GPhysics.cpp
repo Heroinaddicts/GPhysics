@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "Backend.h"
 #include "MeshCooking.h"
 #include "MeshShapeCache.h"
 #include <Jolt/Jolt.h>
@@ -76,35 +76,8 @@ GPhysics::Vector3 Vector(JPH::Vec3Arg v) {
 GPhysics::Quaternion Rotation(JPH::QuatArg v) {
     return {v.GetX(), v.GetY(), v.GetZ(), v.GetW()};
 }
-template<class Coordinates>
-bool Finite(const Coordinates &v) {
-    return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z);
-}
-template<class Pose>
-bool ValidPose(const Pose &pose) {
-    const auto q = pose.Rotation;
-    const double n = double(q.X) * q.X + double(q.Y) * q.Y + double(q.Z) * q.Z + double(q.W) * q.W;
-    return Finite(pose.Position) && std::isfinite(n) && std::fabs(n - 1.0) < 0.001;
-}
-float Combine(float a, float b, GPhysics::CombineMode first, GPhysics::CombineMode second) {
-    const auto mode = std::max(first, second);
-    double value = 0;
-    switch (mode) {
-    case GPhysics::CombineMode::Average:
-        value = (double(a) + b) * 0.5;
-        break;
-    case GPhysics::CombineMode::Minimum:
-        value = std::min(a, b);
-        break;
-    case GPhysics::CombineMode::Multiply:
-        value = double(a) * b;
-        break;
-    case GPhysics::CombineMode::Maximum:
-        value = std::max(a, b);
-        break;
-    }
-    return static_cast<float>(std::min(value, double(std::numeric_limits<float>::max())));
-}
+using GPhysics::Detail::Finite;
+using GPhysics::Detail::ValidPose;
 class BroadLayers final : public JPH::BroadPhaseLayerInterface {
   public:
     JPH::uint GetNumBroadPhaseLayers() const override {
@@ -138,36 +111,51 @@ void AcquireMeshBackend() { AcquireJolt(); }
 void ReleaseMeshBackend() { ReleaseJolt(); }
 }
 namespace GPhysics {
-Material CombineMaterials(const Material &a, const Material &b) {
-    Material result;
-    result.FrictionCombine = std::max(a.FrictionCombine, b.FrictionCombine);
-    result.RestitutionCombine = std::max(a.RestitutionCombine, b.RestitutionCombine);
-    result.Friction = Combine(a.Friction, b.Friction, a.FrictionCombine, b.FrictionCombine);
-    result.Restitution = Combine(a.Restitution, b.Restitution, a.RestitutionCombine, b.RestitutionCombine);
-    return result;
-}
-
-struct MeshCookCache::Impl {
-    explicit Impl(std::size_t budget) : Shapes(budget) {}
+struct JoltMeshCache final : Detail::NativeCache {
+    struct Lease {
+        Lease() { AcquireJolt(); }
+        ~Lease() { ReleaseJolt(); }
+    } Lifetime;
     Detail::MeshShapeCache Shapes;
+    explicit JoltMeshCache(std::size_t budget) : Shapes(budget) {}
 };
 
-MeshCookCache::MeshCookCache(std::size_t budget) {
-    AcquireJolt();
-    try {
-        _Impl = new Impl(budget);
-    } catch (...) {
-        ReleaseJolt();
-        throw;
-    }
+std::unique_ptr<Detail::NativeCache> Detail::JoltCache(size_t budget) {
+    return std::make_unique<JoltMeshCache>(budget);
 }
 
-MeshCookCache::~MeshCookCache() {
-    delete _Impl;
-    ReleaseJolt();
+class JoltWorld final : public Detail::WorldBackend {
+    struct Impl;
+    Impl *_Impl = nullptr;
+
+  public:
+    ~JoltWorld() override;
+    bool Initialize(std::string &, Detail::NativeCache *);
+    bool PutBody(const BodySettings &, std::string &) override;
+    void RemoveBody(uint64_t) override;
+    bool ContainsBody(uint64_t) const override;
+    MeshCookStatistics GetMeshCookStatistics() const override;
+    bool GetBodyState(uint64_t, BodyState &) const override;
+    bool SetPose(uint64_t, const WorldPose &, bool, float) override;
+    bool SetVelocity(uint64_t, Vector3, Vector3) override;
+    bool AddForce(uint64_t, Vector3, bool) override;
+    bool AddTorque(uint64_t, Vector3, bool) override;
+    void SetGravity(Vector3) override;
+    bool Step(float, std::vector<Contact> &, std::string &) override;
+    bool Sweep(uint64_t, Vector3d, double &, std::string &) const override;
+    bool CastShape(const QueryShape &, Vector3d, uint32_t, bool, std::vector<ShapeHit> &,
+                   std::string &, std::span<const uint64_t>) const override;
+    bool Raycast(WorldPoint, Vector3d, uint32_t, bool, RayHit &, const std::vector<uint64_t> &) const override;
+};
+
+std::unique_ptr<Detail::WorldBackend> Detail::CreateJoltWorld(NativeCache *cache, std::string &error) {
+    auto world = std::make_unique<JoltWorld>();
+    if (!world->Initialize(error, cache))
+        return {};
+    return world;
 }
 
-struct World::Impl final : public JPH::ContactListener {
+struct JoltWorld::Impl final : public JPH::ContactListener {
     template<class Base> struct QueryCollector;
     struct BodyRecord {
         JPH::BodyID ID;
@@ -280,8 +268,20 @@ struct World::Impl final : public JPH::ContactListener {
         contact.Normal = Vector(manifold.mWorldSpaceNormal);
         contact.Penetration = manifold.mPenetrationDepth;
         contact.Points.reserve(manifold.mRelativeContactPointsOn1.size());
-        for (JPH::uint i = 0; i < manifold.mRelativeContactPointsOn1.size(); ++i)
-            contact.Points.push_back(Position(manifold.GetWorldSpaceContactPointOn1(i)));
+        // A witness measured relative to a very large box can lose several
+        // millimetres. The sphere has an exact support point along the normal.
+        if (manifold.mRelativeContactPointsOn1.size() == 1 &&
+            ((first->Type == ShapeType::Sphere && second->Type == ShapeType::Box) ||
+             (second->Type == ShapeType::Sphere && first->Type == ShapeType::Box))) {
+            const bool onFirst = first->Type == ShapeType::Sphere;
+            const auto &sphere = onFirst ? *first : *second;
+            const auto &body = onFirst ? a : b;
+            const auto center = body.GetPosition() + body.GetRotation() * Vector(sphere.LocalPose.Position);
+            contact.Points.push_back(Position(center + manifold.mWorldSpaceNormal *
+                                             (onFirst ? sphere.Radius : -sphere.Radius)));
+        } else
+            for (JPH::uint i = 0; i < manifold.mRelativeContactPointsOn1.size(); ++i)
+                contact.Points.push_back(Position(manifold.GetWorldSpaceContactPointOn1(i)));
         if (contact.FirstCollider > contact.SecondCollider) {
             std::swap(contact.FirstCollider, contact.SecondCollider);
             contact.Normal = {-contact.Normal.X, -contact.Normal.Y, -contact.Normal.Z};
@@ -323,8 +323,7 @@ struct World::Impl final : public JPH::ContactListener {
     }
 };
 
-World::World() = default;
-World::~World() {
+JoltWorld::~JoltWorld() {
     if (_Impl) {
         while (!_Impl->Bodies.empty())
             RemoveBody(_Impl->Bodies.begin()->first);
@@ -332,13 +331,13 @@ World::~World() {
         ReleaseJolt();
     }
 }
-bool World::Initialize(std::string &error, MeshCookCache *meshCookCache) {
+bool JoltWorld::Initialize(std::string &error, Detail::NativeCache *meshCookCache) {
     error.clear();
     if (_Impl)
         return true;
     AcquireJolt();
     try {
-        _Impl = new Impl(meshCookCache ? &meshCookCache->_Impl->Shapes : nullptr);
+        _Impl = new Impl(meshCookCache ? &static_cast<JoltMeshCache *>(meshCookCache)->Shapes : nullptr);
         return true;
     } catch (...) {
         ReleaseJolt();
@@ -393,51 +392,18 @@ bool CreatePrimitive(const Primitive &shape, uint64_t collider, JPH::Shape::Shap
 }
 } // namespace
 
-bool World::PutBody(const BodySettings &settings, std::string &error) {
+bool JoltWorld::PutBody(const BodySettings &settings, std::string &error) {
     error.clear();
-    if (!_Impl || !settings.Key || !ValidPose(settings.Transform) || !std::isfinite(settings.Mass) ||
-        settings.Mass <= 0 || !Finite(settings.LinearVelocity) || !Finite(settings.AngularVelocity) ||
-        (settings.AllowedDOFs & ~0x3fu) || settings.Motion > MotionType::Kinematic ||
-        !std::isfinite(settings.GravityFactor) || !std::isfinite(settings.LinearDamping) ||
-        settings.LinearDamping < 0 || !std::isfinite(settings.AngularDamping) ||
-        settings.AngularDamping < 0) {
-        error = "Invalid physics body settings";
-        return false;
-    }
     JPH::StaticCompoundShapeSettings compound;
-    std::set<uint64_t> keys;
     for (std::size_t index = 0; index < settings.Shapes.size(); ++index) {
         const Shape &shape = settings.Shapes[index];
-        if (!shape.Collider || !keys.insert(shape.Collider).second || !ValidPose(shape.LocalPose) ||
-            shape.Layer > 31 || !std::isfinite(shape.Surface.Friction) || shape.Surface.Friction < 0 ||
-            !std::isfinite(shape.Surface.Restitution) || shape.Surface.Restitution < 0 ||
-            shape.Surface.Restitution > 1 || shape.Type > ShapeType::ConvexHull ||
-            shape.Surface.FrictionCombine > CombineMode::Maximum ||
-            shape.Surface.RestitutionCombine > CombineMode::Maximum) {
-            error = "Invalid physics collider settings";
-            return false;
-        }
         JPH::Shape::ShapeResult result;
         if (shape.Type <= ShapeType::Capsule) {
             if (!CreatePrimitive(shape, shape.Collider, result, error))
                 return false;
         } else {
-            if ((!shape.Mesh && !shape.PreparedMesh) || !shape.GeometryRevision) {
-                error = "MeshCollider geometry is unavailable";
-                return false;
-            }
-            if (shape.Type==ShapeType::TriangleMesh && (settings.Motion==MotionType::Dynamic || shape.Trigger)) {
-                error="Non-convex MeshCollider requires a static/kinematic non-trigger body";return false;
-            }
-            if (shape.PreparedMesh) {
-                const auto *native = static_cast<const JPH::Shape *>(shape.PreparedMesh->NativeShape());
-                const auto expected = shape.Type == ShapeType::ConvexHull ? JPH::EShapeSubType::ConvexHull
-                                                                       : JPH::EShapeSubType::Mesh;
-                if (!native || native->GetSubType() != expected ||
-                    !shape.PreparedMesh->SupportsScale(shape.MeshScale)) {
-                    error = "Prepared MeshCollider geometry does not match the collider";
-                    return false;
-                }
+            if (const auto *prepared = BackendAccess::Prepared(shape, PhysicsBackend::Jolt)) {
+                const auto *native = static_cast<const JPH::Shape *>(prepared->Native());
                 if (shape.MeshScale == Vector3{1, 1, 1})
                     compound.AddShape(Vector(shape.LocalPose.Position), Rotation(shape.LocalPose.Rotation),
                                       native, static_cast<std::uint32_t>(index));
@@ -526,7 +492,7 @@ bool World::PutBody(const BodySettings &settings, std::string &error) {
                                                                  : JPH::EActivation::Activate);
     return true;
 }
-void World::RemoveBody(uint64_t key) {
+void JoltWorld::RemoveBody(uint64_t key) {
     if (!_Impl)
         return;
     const auto found = _Impl->Bodies.find(key);
@@ -540,13 +506,13 @@ void World::RemoveBody(uint64_t key) {
             _Impl->PrimitiveShapes.erase(shape.Collider);
     _Impl->Bodies.erase(found);
 }
-MeshCookStatistics World::GetMeshCookStatistics() const {
+MeshCookStatistics JoltWorld::GetMeshCookStatistics() const {
     return _Impl?_Impl->MeshCache.GetStatistics():MeshCookStatistics{};
 }
-bool World::ContainsBody(uint64_t key) const {
+bool JoltWorld::ContainsBody(uint64_t key) const {
     return _Impl && _Impl->Bodies.count(key);
 }
-bool World::GetBodyState(uint64_t key, BodyState &state) const {
+bool JoltWorld::GetBodyState(uint64_t key, BodyState &state) const {
     if (!_Impl)
         return false;
     const auto found = _Impl->Bodies.find(key);
@@ -560,7 +526,7 @@ bool World::GetBodyState(uint64_t key, BodyState &state) const {
     state.Active = api.IsActive(found->second.ID);
     return true;
 }
-bool World::SetPose(uint64_t key, const WorldPose &value, bool kinematic, float deltaSeconds) {
+bool JoltWorld::SetPose(uint64_t key, const WorldPose &value, bool kinematic, float deltaSeconds) {
     if (!_Impl || !ValidPose(value))
         return false;
     const auto found = _Impl->Bodies.find(key);
@@ -575,7 +541,7 @@ bool World::SetPose(uint64_t key, const WorldPose &value, bool kinematic, float 
                                    Rotation(value.Rotation), JPH::EActivation::Activate);
     return true;
 }
-bool World::SetVelocity(uint64_t key, Vector3 linear, Vector3 angular) {
+bool JoltWorld::SetVelocity(uint64_t key, Vector3 linear, Vector3 angular) {
     if (!_Impl || !Finite(linear) || !Finite(angular))
         return false;
     const auto found = _Impl->Bodies.find(key);
@@ -590,7 +556,7 @@ bool World::SetVelocity(uint64_t key, Vector3 linear, Vector3 angular) {
     _Impl->Physics.GetBodyInterface().ActivateBody(found->second.ID);
     return true;
 }
-bool World::AddForce(uint64_t key, Vector3 value, bool impulse) {
+bool JoltWorld::AddForce(uint64_t key, Vector3 value, bool impulse) {
     if (!_Impl || !Finite(value))
         return false;
     const auto found = _Impl->Bodies.find(key);
@@ -607,7 +573,7 @@ bool World::AddForce(uint64_t key, Vector3 value, bool impulse) {
         api.AddForce(found->second.ID, Vector(value));
     return true;
 }
-bool World::AddTorque(uint64_t key, Vector3 value, bool impulse) {
+bool JoltWorld::AddTorque(uint64_t key, Vector3 value, bool impulse) {
     if (!_Impl || !Finite(value))
         return false;
     const auto found = _Impl->Bodies.find(key);
@@ -624,11 +590,11 @@ bool World::AddTorque(uint64_t key, Vector3 value, bool impulse) {
         api.AddTorque(found->second.ID, Vector(value));
     return true;
 }
-void World::SetGravity(Vector3 gravity) {
+void JoltWorld::SetGravity(Vector3 gravity) {
     if (_Impl && Finite(gravity))
         _Impl->Physics.SetGravity(Vector(gravity));
 }
-bool World::Step(float delta, std::vector<Contact> &events, std::string &error) {
+bool JoltWorld::Step(float delta, std::vector<Contact> &events, std::string &error) {
     error.clear();
     events.clear();
     if (!_Impl || !std::isfinite(delta) || delta <= 0) {
@@ -688,7 +654,7 @@ bool World::Step(float delta, std::vector<Contact> &events, std::string &error) 
     return true;
 }
 
-bool World::Sweep(uint64_t key, Vector3d displacement, double &safeFraction, std::string &error) const {
+bool JoltWorld::Sweep(uint64_t key, Vector3d displacement, double &safeFraction, std::string &error) const {
     safeFraction = 0;
     error.clear();
     if (!_Impl || !_Impl->Bodies.contains(key)) {
@@ -826,7 +792,7 @@ bool Grazes(const ShapeResults &results, const JPH::TransformedShape &target, JP
 // Keep only the best contact for each collider as triangles arrive. A target
 // body can contain many different layers, triggers and shared mesh leaves.
 template<class Base>
-struct World::Impl::QueryCollector final : Base {
+struct JoltWorld::Impl::QueryCollector final : Base {
     const Impl &Data;
     ShapeResults &Results;
     const BodyRecord *Target = nullptr;
@@ -895,7 +861,7 @@ struct World::Impl::QueryCollector final : Base {
     }
 };
 
-bool World::CastShape(const QueryShape &shape, Vector3d displacement, uint32_t mask, bool triggers,
+bool JoltWorld::CastShape(const QueryShape &shape, Vector3d displacement, uint32_t mask, bool triggers,
                       std::vector<ShapeHit> &hits, std::string &error,
                       std::span<const uint64_t> ignoredColliders) const {
     hits.clear();
@@ -995,7 +961,7 @@ JPH::RVec3 AnchorOnRay(JPH::RVec3Arg start, JPH::RVec3Arg delta, unsigned axis, 
 }
 }
 
-bool World::Raycast(WorldPoint origin, Vector3d displacement, uint32_t mask, bool triggers, RayHit &hit,
+bool JoltWorld::Raycast(WorldPoint origin, Vector3d displacement, uint32_t mask, bool triggers, RayHit &hit,
                     const std::vector<uint64_t>& ignoredColliders) const {
     hit = {};
     const WorldPoint end{origin.X + displacement.X, origin.Y + displacement.Y, origin.Z + displacement.Z};

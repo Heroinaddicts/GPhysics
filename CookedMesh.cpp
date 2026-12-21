@@ -1,3 +1,4 @@
+#include "Backend.h"
 #include "MeshCooking.h"
 
 #include <Jolt/AABBTree/NodeCodec/NodeCodecQuadTreeHalfFloat.h>
@@ -155,14 +156,16 @@ bool ValidPayload(std::span<const std::uint8_t> bytes, bool convex) {
 }
 } // namespace
 
-struct CookedMesh::Impl {
+struct JoltNativeMesh final : Detail::NativeMesh {
+    bool SupportsScale(Vector3) const override;
+    const void *Native() const override { return Shape.GetPtr(); }
     BackendLease Lease;
     JPH::RefConst<JPH::Shape> Shape;
 };
 
-std::uint64_t MeshArtifactFormat() { return Format(); }
+std::uint64_t Detail::JoltFormat() noexcept { return Format(); }
 
-bool CookMeshArtifact(const MeshGeometry &mesh, bool convex, std::vector<std::uint8_t> &output, std::string &error) {
+bool Detail::JoltCookArtifact(const MeshGeometry &mesh, bool convex, std::vector<std::uint8_t> &output, std::string &error) {
     error.clear();
     const BackendLease lease;
     const auto cooked = Detail::CreateMeshShape(mesh, convex, 0);
@@ -194,21 +197,11 @@ bool CookMeshArtifact(const MeshGeometry &mesh, bool convex, std::vector<std::ui
     return true;
 }
 
-CookedMesh::~CookedMesh() { delete _Impl; }
-CookedMesh::CookedMesh(CookedMesh &&other) noexcept : _Impl(std::exchange(other._Impl, nullptr)) {}
-CookedMesh &CookedMesh::operator=(CookedMesh &&other) noexcept {
-    if (this != &other) {
-        delete _Impl;
-        _Impl = std::exchange(other._Impl, nullptr);
-    }
-    return *this;
-}
-
-bool CookedMesh::Restore(std::span<const std::uint8_t> bytes, bool convex, std::string &error) {
+std::unique_ptr<Detail::NativeMesh> Detail::JoltRestore(std::span<const std::uint8_t> bytes, bool convex, std::string &error) {
     error.clear();
     if (bytes.size() < HeaderSize || !std::equal(Magic.begin(), Magic.end(), bytes.begin())) {
         error = "Invalid Jolt mesh artifact header";
-        return false;
+        return {};
     }
     bytes = bytes.subspan(Magic.size());
     std::uint64_t format = 0, hash = 0;
@@ -216,31 +209,29 @@ bool CookedMesh::Restore(std::span<const std::uint8_t> bytes, bool convex, std::
     if (!ReadValue(bytes, format) || format != Format() || !ReadValue(bytes, size) ||
         !ReadValue(bytes, hash) || size != bytes.size()) {
         error = "Jolt mesh artifact format or size does not match";
-        return false;
+        return {};
     }
     if (!ValidPayload(bytes, convex) || hash != PayloadHash(bytes)) {
         error = "Invalid Jolt mesh artifact payload";
-        return false;
+        return {};
     }
     const BackendLease lease;
     ArtifactReader reader(bytes);
     auto restored = JPH::Shape::sRestoreFromBinaryState(reader);
     if (restored.HasError() || !reader.IsComplete()) {
         error = "Cannot restore Jolt mesh artifact";
-        return false;
+        return {};
     }
-    auto *next = new Impl{{}, restored.Get()};
-    delete std::exchange(_Impl, next);
-    return true;
+    auto next = std::make_unique<JoltNativeMesh>();
+    next->Shape = restored.Get();
+    return next;
 }
 
-const void *CookedMesh::NativeShape() const { return _Impl ? _Impl->Shape.GetPtr() : nullptr; }
-
-bool CookedMesh::SupportsScale(Vector3 scale) const {
-    if (!_Impl || !std::isfinite(scale.X) || !std::isfinite(scale.Y) || !std::isfinite(scale.Z) ||
-        !_Impl->Shape->IsValidScale(JPH::Vec3(scale.X, scale.Y, scale.Z)))
+bool JoltNativeMesh::SupportsScale(Vector3 scale) const {
+    if (!std::isfinite(scale.X) || !std::isfinite(scale.Y) || !std::isfinite(scale.Z) ||
+        !Shape->IsValidScale(JPH::Vec3(scale.X, scale.Y, scale.Z)))
         return false;
-    if (_Impl->Shape->GetSubType() == JPH::EShapeSubType::ConvexHull)
+    if (Shape->GetSubType() == JPH::EShapeSubType::ConvexHull)
         return true;
 
     // Triangle active-edge flags are baked in local space. An anisotropic

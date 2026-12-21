@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -51,7 +51,7 @@ struct Fixture {
     std::vector<Contact> events;
 
     Fixture() {
-        Check(world.Initialize(error), error);
+        Check(world.Initialize(error, nullptr, TestBackend), error);
         world.SetGravity({});
     }
     void Put(const BodySettings& body) { Check(world.PutBody(body, error), error); }
@@ -292,6 +292,53 @@ void CheckCcd(WorldPoint origin) {
     }
     std::cout << "  CCD projectile centre relative to 50 mm wall (m): " << endpoint << '\n';
 }
+void SimultaneousIslands() {
+    Fixture fixture;
+    // One static sensor spans both islands. The centres of the movers run
+    // across a local origin boundary during the same 0.5 mm/step motion.
+    auto sensor = Body(1, MotionType::Static, {50016, 0, 0});
+    sensor.Shapes[0].HalfExtents = {50002, 0.25f, 2};
+    sensor.Shapes[0].Trigger = true;
+    fixture.Put(sensor);
+    constexpr double start = 15.9955;
+    for (unsigned island = 0; island < 2; ++island) {
+        auto mover = Body(2 + island, MotionType::Dynamic, {100000.0 * island + start, .49, 0});
+        mover.Shapes[0].Type = ShapeType::Sphere;
+        mover.Shapes[0].Radius = 0.25f;
+        mover.LinearVelocity = {.03f, 0, 0};
+        mover.AllowSleeping = false;
+        fixture.Put(mover);
+    }
+    double maximum = 0;
+    for (unsigned frame = 0; frame < 24; ++frame) {
+        fixture.Step();
+        Check(fixture.events.size() == 2, "Lost one of two distant active contacts");
+        for (unsigned island = 0; island < 2; ++island) {
+            const auto &contact = fixture.events[island];
+            const double x = 100000.0 * island + start + (frame + 1) * double(.03f) * StepTime;
+            const auto actual = fixture.State(2 + island);
+            const double error = Distance(actual.Transform.Position, {x, .49, 0});
+            maximum = std::max(maximum, error);
+            Near(error, 0, PointTolerance, "Simultaneous migration position");
+            Check(actual.Active && contact.FirstCollider == 1 && contact.SecondCollider == 2 + island &&
+                  contact.Trigger && !contact.Points.empty() && contact.Normal.Y > .99f &&
+                  contact.State == (frame ? Contact::Phase::Stay : Contact::Phase::Enter),
+                  "Migration interrupted an active trigger or reversed its normal");
+            Near(contact.Points[0].X, x - double(.03f) * StepTime, PointTolerance, "Migration contact point");
+        }
+    }
+    RayHit ray;
+    Check(fixture.world.Raycast({0, .49, 0}, {100020, 0, 0}, ~0u, false, ray, {2}) && ray.Collider == 3,
+          "Remote ray did not see migrated body");
+    Near(ray.Position.X, fixture.State(3).Transform.Position.X - .25, .01, "Remote ray at 100 km");
+    fixture.world.RemoveBody(1);
+    fixture.Step();
+    Check(fixture.events.size() == 2 && fixture.events[0].State == Contact::Phase::Exit &&
+          fixture.events[1].State == Contact::Phase::Exit, "Shared sensor removal did not terminate both contacts");
+    fixture.Step();
+    Check(fixture.events.empty(), "Repeated sensor exits after migration");
+    std::cout << "Simultaneous islands and migration, maximum position error (m) " << maximum << '\n';
+}
 } // namespace
 
 int main() {
@@ -301,6 +348,7 @@ int main() {
     }};
     try {
         std::cout << std::setprecision(12);
+        SimultaneousIslands();
         Landing baseline;
         for (std::size_t i = 0; i < offsets.size(); ++i) {
             const auto origin = offsets[i];

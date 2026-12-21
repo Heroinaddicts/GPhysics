@@ -4,10 +4,25 @@
 #include <span>
 #include <string>
 #include <vector>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
-// Backend-only values. No Runtime nodes, Editor/Qt, GPU objects or Jolt types
+// Backend-only values. No Runtime nodes, Editor/Qt, GPU objects or SDK types
 // cross this boundary. The owner calls all World methods on one thread.
 namespace GPhysics {
+enum class PhysicsBackend : uint8_t { Jolt, PhysX };
+// Build-time exclusion never changes the default. A missing backend fails
+// explicitly. TARGET_OS_MAC also includes iOS, so only use TARGET_OS_OSX.
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+inline constexpr PhysicsBackend DefaultPhysicsBackend = PhysicsBackend::Jolt;
+#else
+inline constexpr PhysicsBackend DefaultPhysicsBackend = PhysicsBackend::PhysX;
+#endif
+// One argument tests build support. The diagnostic overload probes actual initialization.
+bool IsBackendAvailable(PhysicsBackend) noexcept;
+bool IsBackendAvailable(PhysicsBackend, std::string &error);
+
 struct Vector3 {
     float X = 0, Y = 0, Z = 0;
     bool operator==(const Vector3 &) const = default;
@@ -52,11 +67,13 @@ struct MeshGeometry {
 };
 // No World or GPU is needed. Convex output is the actual cooked hull (radius 0),
 // useful for editor wireframes; invalid/non-finite/degenerate input fails.
-bool CookMeshGeometry(const MeshGeometry &, bool convex, MeshGeometry &, std::string &error);
-// Backend artifact for the current Jolt revision and target. Cooking may run
-// on import workers and does not need a World.
-std::uint64_t MeshArtifactFormat();
-bool CookMeshArtifact(const MeshGeometry &, bool convex, std::vector<std::uint8_t> &, std::string &error);
+bool CookMeshGeometry(const MeshGeometry &, bool convex, MeshGeometry &, std::string &error,
+                      PhysicsBackend backend = DefaultPhysicsBackend);
+// Backend artifact for the selected SDK and target. Zero means unavailable.
+// Cooking may run on import workers and does not need a World.
+std::uint64_t MeshArtifactFormat(PhysicsBackend backend = DefaultPhysicsBackend);
+bool CookMeshArtifact(const MeshGeometry &, bool convex, std::vector<std::uint8_t> &, std::string &error,
+                      PhysicsBackend backend = DefaultPhysicsBackend);
 // Owns immutable native geometry restored once per mesh asset and shape kind.
 // The object and any borrowed views are used on the owning thread.
 class CookedMesh final {
@@ -67,14 +84,14 @@ class CookedMesh final {
     CookedMesh &operator=(const CookedMesh &) = delete;
     CookedMesh(CookedMesh &&) noexcept;
     CookedMesh &operator=(CookedMesh &&) noexcept;
-    bool Restore(std::span<const std::uint8_t>, bool convex, std::string &error);
+    bool Restore(std::span<const std::uint8_t>, bool convex, std::string &error,
+                 PhysicsBackend backend = DefaultPhysicsBackend);
     bool SupportsScale(Vector3) const;
 
   private:
     struct Impl;
     Impl *_Impl = nullptr;
-    const void *NativeShape() const;
-    friend class World;
+    friend struct BackendAccess;
 };
 struct Shape {
     uint64_t Collider = 0;
@@ -142,7 +159,7 @@ struct ShapeHit {
     double Fraction = 0, Distance = 0, PenetrationDepth = 0;
     bool InitialOverlap = false;
 };
-// Backend diagnostics only; no Jolt values or SDK virtual methods are exposed.
+// Backend diagnostics only; no native values or SDK virtual methods are exposed.
 struct MeshCookStatistics {
     uint64_t CookCalls=0,CacheHits=0,CachedShapes=0,RetainedBytes=0;
 };
@@ -167,7 +184,9 @@ class World {
     ~World();
     World(const World &) = delete;
     World &operator=(const World &) = delete;
-    bool Initialize(std::string &error, MeshCookCache *meshCookCache = nullptr);
+    // A world and its cache bind to one backend. A different backend requires new owners.
+    bool Initialize(std::string &error, MeshCookCache *meshCookCache = nullptr,
+                    PhysicsBackend backend = DefaultPhysicsBackend);
     bool PutBody(const BodySettings &, std::string &error);
     void RemoveBody(uint64_t key);
     bool ContainsBody(uint64_t key) const;

@@ -1,5 +1,11 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
+#if GPHYSICS_TEST_JOLT
 #include "MeshShapeCache.h"
+using Cache = GPhysics::Detail::MeshShapeCache;
+#else
+#include "PhysX/MeshStore.h"
+using Cache = GPhysics::Detail::MeshStore;
+#endif
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -14,35 +20,44 @@ GPhysics::MeshGeometry Plane() {
 }
 uint64_t CollidingFingerprint(const GPhysics::MeshGeometry&,bool){return 0;}
 void CollisionSafetyAndBudget() {
-    std::string error;GPhysics::World lifetime;Check(lifetime.Initialize(error),error);
-    GPhysics::Detail::MeshShapeCache cache(1024*1024,CollidingFingerprint);
+    std::string error;GPhysics::World lifetime;Check(lifetime.Initialize(error, nullptr, TestBackend),error);
+    const auto cook = [&](Cache &store, const GPhysics::MeshGeometry &mesh, bool convex) {
+#if GPHYSICS_TEST_JOLT
+        return !store.Cook(mesh,convex,0).HasError();
+#else
+        return store.Cook(mesh,convex,error) != nullptr;
+#endif
+    };
+    Cache cache(1024*1024,CollidingFingerprint);
     const auto mesh=Tetrahedron();auto changed=mesh;changed.Vertices[3].Y=3;
-    Check(!cache.Cook(mesh,false,0).HasError()&&!cache.Cook(changed,false,0).HasError(),"Valid mesh failed cooking");
+    Check(cook(cache,mesh,false)&&cook(cache,changed,false),"Valid mesh failed cooking");
     Check(cache.GetStatistics().CookCalls==2&&cache.GetStatistics().CacheHits==0,
         "Hash collision aliased different vertex contents");
-    Check(!cache.Cook(mesh,false,0).HasError()&&cache.GetStatistics().CacheHits==1,
+    Check(cook(cache,mesh,false)&&cache.GetStatistics().CacheHits==1,
         "Exact content failed collision-safe cache lookup");
     auto changedIndices=mesh;std::swap(changedIndices.Indices[0],changedIndices.Indices[1]);
-    Check(!cache.Cook(changedIndices,false,0).HasError()&&cache.GetStatistics().CookCalls==3,
+    Check(cook(cache,changedIndices,false)&&cache.GetStatistics().CookCalls==3,
         "Changed triangle winding reused another index buffer");
-    Check(!cache.Cook(mesh,true,0).HasError()&&cache.GetStatistics().CookCalls==4,
+    Check(cook(cache,mesh,true)&&cache.GetStatistics().CookCalls==4,
         "Convex and triangle recipes shared the same cache entry");
     auto signedZero=mesh;signedZero.Vertices[0].Y=-0.0f;
-    Check(!cache.Cook(signedZero,false,0).HasError()&&cache.GetStatistics().CookCalls==5,
+    Check(cook(cache,signedZero,false)&&cache.GetStatistics().CookCalls==5,
         "Cache rounded/normalized float bits");
     auto invalid=mesh;invalid.Indices[0]=999;
-    Check(cache.Cook(invalid,false,0).HasError()&&cache.GetStatistics().CachedShapes==5,
+    Check(!cook(cache,invalid,false)&&cache.GetStatistics().CachedShapes==5,
         "Invalid geometry entered the cache");
+#if GPHYSICS_TEST_JOLT
     Check(!cache.Cook(mesh,false,123).HasError()&&cache.GetStatistics().CookCalls==7,
         "Identity-bearing compound leaf entered a shared zero-userdata cache");
-    GPhysics::Detail::MeshShapeCache tiny(1);
-    Check(!tiny.Cook(mesh,false,0).HasError()&&!tiny.Cook(mesh,false,0).HasError(),"Budget fallback failed ordinary cooking");
+#endif
+    Cache tiny(1);
+    Check(cook(tiny,mesh,false)&&cook(tiny,mesh,false),"Budget fallback failed ordinary cooking");
     const auto statistics=tiny.GetStatistics();
     Check(statistics.CookCalls==2&&!statistics.CacheHits&&!statistics.CachedShapes&&!statistics.RetainedBytes,
         "Budget overflow retained shapes or silently reused an untracked shape");
 }
 void BodiesAndQueries() {
-    std::string error;GPhysics::World world;Check(world.Initialize(error),error);
+    std::string error;GPhysics::World world;Check(world.Initialize(error, nullptr, TestBackend),error);
     auto mesh=Plane();
     GPhysics::BodySettings first;first.Key=1;GPhysics::Shape shape;
     shape.Collider=0x100000001ull;shape.Type=GPhysics::ShapeType::TriangleMesh;
@@ -130,14 +145,14 @@ void CacheSurvivesWorldReplacement() {
     body.Shapes = {shape};
     {
         GPhysics::World world;
-        Check(world.Initialize(error, &cache) && world.PutBody(body, error), error);
+        Check(world.Initialize(error, &cache, TestBackend) && world.PutBody(body, error), error);
         Check(world.GetMeshCookStatistics().CookCalls == 1, "First world did not cook its mesh");
     }
 
     GPhysics::World world;
     body.Shapes[0].Collider = 202;
     body.Transform.Position.Y = -2;
-    Check(world.Initialize(error, &cache) && world.PutBody(body, error), error);
+    Check(world.Initialize(error, &cache, TestBackend) && world.PutBody(body, error), error);
     const auto stats = world.GetMeshCookStatistics();
     Check(stats.CookCalls == 1 && stats.CacheHits == 1,
         "Identical geometry was recooked after the first world was destroyed");
@@ -149,28 +164,28 @@ void CacheSurvivesWorldReplacement() {
 void CookedArtifacts() {
     std::string error;
     std::vector<std::uint8_t> triangleBytes, convexBytes;
-    Check(GPhysics::MeshArtifactFormat() != 0, "Artifact format has no identity");
-    Check(GPhysics::CookMeshArtifact(Plane(), false, triangleBytes, error), error);
-    Check(GPhysics::CookMeshArtifact(Tetrahedron(), true, convexBytes, error), error);
-    Check(!GPhysics::CookMeshArtifact({}, true, convexBytes, error), "Invalid geometry produced an artifact");
+    Check(GPhysics::MeshArtifactFormat(TestBackend) != 0, "Artifact format has no identity");
+    Check(GPhysics::CookMeshArtifact(Plane(), false, triangleBytes, error, TestBackend), error);
+    Check(GPhysics::CookMeshArtifact(Tetrahedron(), true, convexBytes, error, TestBackend), error);
+    Check(!GPhysics::CookMeshArtifact({}, true, convexBytes, error, TestBackend), "Invalid geometry produced an artifact");
     GPhysics::CookedMesh triangle, convex;
-    Check(triangle.Restore(triangleBytes, false, error), error);
-    Check(convex.Restore(convexBytes, true, error), error);
+    Check(triangle.Restore(triangleBytes, false, error, TestBackend), error);
+    Check(convex.Restore(convexBytes, true, error, TestBackend), error);
     Check(triangle.SupportsScale({2, 2, 2}) && !triangle.SupportsScale({-2, 2, 2}) &&
         !triangle.SupportsScale({2, 2, 3}) && convex.SupportsScale({-2, 2, 3}) &&
         !convex.SupportsScale({2, 0, 2}), "Prepared scale support does not match raw mesh fallback");
-    Check(!triangle.Restore(convexBytes, false, error), "Convex artifact loaded as a triangle mesh");
-    Check(!triangle.Restore(std::span(triangleBytes).first(triangleBytes.size() - 1), false, error),
+    Check(!triangle.Restore(convexBytes, false, error, TestBackend), "Convex artifact loaded as a triangle mesh");
+    Check(!triangle.Restore(std::span(triangleBytes).first(triangleBytes.size() - 1), false, error, TestBackend),
         "Truncated artifact restored");
     auto corrupted = triangleBytes;
     corrupted.back() ^= 1;
-    Check(!triangle.Restore(corrupted, false, error), "Corrupted payload restored");
+    Check(!triangle.Restore(corrupted, false, error, TestBackend), "Corrupted payload restored");
     corrupted = triangleBytes;
     corrupted[8] ^= 1;
-    Check(!triangle.Restore(corrupted, false, error), "Incompatible format restored");
+    Check(!triangle.Restore(corrupted, false, error, TestBackend), "Incompatible format restored");
 
     GPhysics::World world;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     GPhysics::Shape shape;
     shape.Collider = 0x100000001ull;
     shape.Type = GPhysics::ShapeType::TriangleMesh;
@@ -213,13 +228,13 @@ void CookedArtifacts() {
     Check(world.GetMeshCookStatistics().CookCalls == 0, "Prepared bodies unexpectedly ran the mesh cooker");
 }
 void ContactsAndMaterials(bool usePrepared) {
-    std::string error;GPhysics::World world;Check(world.Initialize(error),error);
+    std::string error;GPhysics::World world;Check(world.Initialize(error, nullptr, TestBackend),error);
     auto plane=Plane(),hull=Tetrahedron();GPhysics::Shape shape;
     GPhysics::CookedMesh cookedPlane, cookedHull;
     if (usePrepared) {
         std::vector<std::uint8_t> bytes;
-        Check(GPhysics::CookMeshArtifact(plane, false, bytes, error) && cookedPlane.Restore(bytes, false, error), error);
-        Check(GPhysics::CookMeshArtifact(hull, true, bytes, error) && cookedHull.Restore(bytes, true, error), error);
+        Check(GPhysics::CookMeshArtifact(plane, false, bytes, error, TestBackend) && cookedPlane.Restore(bytes, false, error, TestBackend), error);
+        Check(GPhysics::CookMeshArtifact(hull, true, bytes, error, TestBackend) && cookedHull.Restore(bytes, true, error, TestBackend), error);
     }
     shape.Type=GPhysics::ShapeType::TriangleMesh;shape.Mesh=&plane;shape.GeometryRevision=1;shape.Collider=100;
     if (usePrepared) {

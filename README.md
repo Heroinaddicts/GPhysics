@@ -1,13 +1,21 @@
 # GPhysics
 
 GPhysics is a pure C++ physics backend privately linked into GRuntime.
-It wraps **Jolt Physics 5.6.0**, commit
-`e77f175595e64cb44218cc9d9d56fc365ad0e36a` (MIT license). CMake downloads the
-pinned archive into the build dependency directory and verifies its SHA-256.
+It supports **Jolt Physics 5.6.0** (MIT, commit
+`e77f175595e64cb44218cc9d9d56fc365ad0e36a`) and **NVIDIA PhysX CPU 5.9.1**
+([Apache-2.0](https://github.com/NVIDIA-Omniverse/PhysX/blob/4f5f47733d72bc0966af6b1e469eb76acbae7d69/physx/LICENSE.md),
+commit `4f5f47733d72bc0966af6b1e469eb76acbae7d69`). CMake downloads the
+pinned archives into the build dependency directory and verifies their SHA-256.
 The upstream source and generated files are not part of the Editor/Runtime SDK.
 
-The backend uses CPU jobs on macOS, Windows, Linux, iOS and Android.
-Jolt's GPU compute backends and sample applications are disabled.
+Both SDKs are private static dependencies by default. The public constant
+`DefaultPhysicsBackend` selects Jolt on macOS and PhysX CPU on every other
+target, including iOS. This platform default is independent of the compiled
+set. An unavailable choice fails explicitly. Specify Jolt explicitly for a
+Jolt-only build on Windows or Linux. Choose a backend when creating a world,
+and use the same choice to cook and restore its meshes.
+No CUDA runtime or NVIDIA GPU is required. See [后端选择、精度和生命周期](Backends.md)
+for the initialization and failure contracts, platform notes and test matrix.
 
 ### World coordinates
 
@@ -24,13 +32,15 @@ must be cooked with the matching backend.
 It returns the nearest accepted collider, distance in metres and fraction of
 the full segment. The broad phase encloses the double endpoints using outward
 rounding. Candidate bounds limit the narrow phase to occupied intervals.
-Jolt takes a float displacement and fraction for each cast. The backend uses
+Jolt takes a float displacement and fraction for each cast. The Jolt backend uses
 512 m segments and computes hit positions near the candidate in double. For an
 individual body spanning more than 131,072 m along the ray, the segment length
 grows to bound the number of narrow-phase casts on long misses.
 The acceptance limits are 0.1 mm for short static rays and 1 cm for 10 km and
 100 km non-grazing rays. Geometry expressed in shape-local float coordinates
 must itself preserve the required detail.
+PhysX clips each query in double against the bounds of each candidate leaf,
+then casts in a frame centred on the target. Scene origins do not limit queries.
 
 ### Translational body sweeps
 
@@ -68,16 +78,23 @@ for contact directions, tolerances, ordering and filters.
 Runtime owns fixed-step scheduling and all node/component identities. GPhysics
 only owns bodies, collision shapes and value contacts. Shape user data preserves
 the Runtime's per-Collider mapping through compound bodies. Contact manifold
-reduction is disabled to preserve distinct Collider material/Trigger identities.
-Worker callbacks collect values under a multi-producer queue lock. Runtime
+reduction is disabled in Jolt to preserve distinct Collider material/Trigger identities.
+Jolt worker callbacks collect values under a multi-producer queue lock. PhysX
+collects per-shape contact manifolds at result fetch, including sensors. Runtime
 subscribers are invoked only after `World::Step` returns.
+
+PhysX uses the temporal Gauss-Seidel solver (TGS) with static friction enabled.
+This reduces the tendency of a sliding contact to pull a stationary body back
+towards an old friction anchor. Its triangle mesh cooker keeps all edges active
+to support rounded shapes on shallow ridges. This increases contact generation
+work. PhysX mesh artifacts use format version 2 and must be cooked again when
+the format identity changes.
 
 The backend provides Box, Sphere, Capsule, triangle-mesh and convex-hull shapes, compound bodies,
 Dynamic/Kinematic/Static motion, forces/impulses, collision masks, CCD and raycasts.
 Non-convex triangle meshes support Static and Kinematic bodies; Dynamic bodies
-and Triggers require a convex hull. Convex cooking uses Jolt's 256 hull-vertex
-limit (interior input vertices are discarded) and reports a cooking failure
-rather than replacing the mesh with a primitive. Referenced vertices, indices,
+and Triggers require a convex hull. Convex cooking is subject to the selected
+SDK's vertex and face limits. Cooking failures are reported. Referenced vertices, indices,
 finite positions and nondegenerate triangles are validated. `CookMeshGeometry`
 returns the actual radius-zero hull for Runtime's editor/debug wireframes without
 creating a physics World. Runtime caches source decoding and body-local affine
@@ -90,18 +107,18 @@ without Collider geometry to continue moving under gravity without contact.
 Physics materials have one friction coefficient, restitution and independent
 combine modes. The selected mode priority is Maximum > Multiply > Minimum >
 Average. Large finite pair values are reduced in double precision and clamped
-to finite float before passing to Jolt. Independent PhysX-style static/dynamic
-friction is not claimed or silently approximated.
+to finite float before passing to Jolt. PhysX uses the same coefficient for
+static and dynamic friction and limits it to 1e8 for float solver arithmetic.
 
 Runtime validates positive, orthogonal TRS transforms. Box colliders accept
 nonuniform positive scale; Sphere/Capsule currently require uniform world scale.
 Shear and singular/negative scale are reported as unsupported. Locking all six
-degrees of freedom uses a zero-velocity kinematic carrier inside Jolt, while the
+degrees of freedom uses a zero-velocity kinematic carrier, while the
 public body retains its configured motion type and collision/trigger semantics.
 The carrier rejects accumulated motion from forces and velocities; unlocking
 restores the configured dynamic/kinematic behavior. Physics poses
-are separate from authoring values and reset when gameplay ends. Mesh cooking,
-joints, character controllers and ragdolls are not implemented in this version.
+are separate from authoring values and reset when gameplay ends. Joints,
+character controllers and ragdolls are outside the public interface.
 
 The Runtime SDK exposes each supported Rigidbody setting through
 `IRigidbodyComponent`: enabled state, motion type, mass, gravity factor, linear
@@ -160,7 +177,10 @@ ctest --test-dir /tmp/gamesprout-gphysics --output-on-failure
 ```
 
 For an offline build, pass `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT=<path>`
-with the root of the pinned Jolt source tree. For a multi-configuration
+and `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX=<path>` for the enabled SDKs.
+The PhysX path contains the `physx/` directory. To omit a backend, use
+`-DGPHYSICS_ENABLE_JOLT=OFF` or `-DGPHYSICS_ENABLE_PHYSX=OFF`.
+For a multi-configuration
 generator, omit `-DCMAKE_BUILD_TYPE=Release`, build with `--config Release`
 and run CTest with `-C Release`.
 
@@ -168,27 +188,29 @@ and run CTest with `-C Release`.
 at the origin and at 10 km and 100 km offsets.
 `GPhysics.RayPrecision` checks long rays, sub-millimetre broad-phase targets,
 compound leaves, filters and segment boundaries.
+`GPhysics.SurfaceContacts` checks shared edges, small changes of grade,
+wall normals, sliding stops, resting inclines, drops and stack stability.
+The suite contains 17 checks with both backends or 9 with one backend.
 
 See upstream [license](https://github.com/jrouwe/JoltPhysics/blob/v5.6.0/LICENSE)
 and [architecture](https://jrouwe.github.io/JoltPhysics/) for engine constraints.
 
 ## Reusing cooked mesh leaves
 
-A World retains up to 32 MiB of comparison geometry plus reported Jolt leaf
-memory for exactly identical single-Collider mesh bodies. Triangle meshes and
+A World or shared MeshCookCache retains up to 32 MiB by default for comparison
+geometry and backend shape accounting. Triangle meshes and
 convex hulls use separate recipes. A content fingerprint only selects candidate
 entries: every vertex's original float bits and every index must also match.
 No quantization, approximate match, or borrowed geometry pointer is retained.
 Oversized entries and a full budget fall back to ordinary cooking.
 
-Cached leaves have zero Collider user data. A single-shape body's contact,
-material, trigger, layer and raycast identity is resolved from that body's own
-current BodyRecord. Compound bodies still cook identity-bearing leaves and use
-subshape user data. Ray queries enter shared zero-userdata leaves, then apply
-the body-specific Collider exclusions and query mask to the collected hits.
+Cached geometry holds no collider identity. Jolt resolves a leaf through the
+owning body's shape settings and compound index. PhysX uses a separate shape
+per collider with shared immutable mesh data. Queries apply the collider
+exclusions and query mask individually.
 Removing/replacing one body does not mutate another body's shared shape.
 
 `World::GetMeshCookStatistics()` is a backend-only value diagnostic for cook
 calls, cache hits, retained shapes and retained bytes; it adds no Runtime SDK
-virtual method or Editor dependency. The extra cache references live only as
-long as their World. Live bodies retain their own Jolt shape references.
+virtual method or Editor dependency. An external cache must outlive all worlds
+borrowing it. Live bodies retain their own native geometry references.

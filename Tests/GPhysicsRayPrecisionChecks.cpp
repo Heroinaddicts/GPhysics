@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
 
 #include <algorithm>
 #include <cmath>
@@ -272,7 +272,7 @@ int main() {
     try {
         std::string error;
         GPhysics::World world;
-        if (!world.Initialize(error))
+        if (!world.Initialize(error, nullptr, TestBackend))
             throw std::runtime_error(error);
         Measurements measurements;
         LongPlaneHits(world, measurements);

@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -13,14 +13,14 @@ int main() {
     try {
         std::string error;GPhysics::MeshGeometry hull;
         auto input=Tetrahedron();
-        Check(GPhysics::CookMeshGeometry(input,true,hull,error)&&hull.Vertices.size()==4&&hull.Indices.size()==12,error);
+        Check(GPhysics::CookMeshGeometry(input,true,hull,error, TestBackend)&&hull.Vertices.size()==4&&hull.Indices.size()==12,error);
         auto invalid=input;invalid.Indices[0]=500;
-        Check(!GPhysics::CookMeshGeometry(invalid,false,hull,error)&&!error.empty(),"Out-of-range mesh index cooked");
+        Check(!GPhysics::CookMeshGeometry(invalid,false,hull,error, TestBackend)&&!error.empty(),"Out-of-range mesh index cooked");
         invalid=input;invalid.Vertices[0].X=std::numeric_limits<float>::quiet_NaN();
-        Check(!GPhysics::CookMeshGeometry(invalid,true,hull,error),"NaN mesh position cooked");
+        Check(!GPhysics::CookMeshGeometry(invalid,true,hull,error, TestBackend),"NaN mesh position cooked");
         invalid=input;invalid.Indices[0]=invalid.Indices[1];
-        Check(!GPhysics::CookMeshGeometry(invalid,false,hull,error),"Degenerate triangle cooked");
-        GPhysics::World world;Check(world.Initialize(error),error);
+        Check(!GPhysics::CookMeshGeometry(invalid,false,hull,error, TestBackend),"Degenerate triangle cooked");
+        GPhysics::World world;Check(world.Initialize(error, nullptr, TestBackend),error);
         GPhysics::MeshGeometry plane{{{-10,0,-10},{10,0,-10},{10,0,10},{-10,0,10}},{0,2,1,0,3,2}};
         GPhysics::BodySettings floor;floor.Key=1;GPhysics::Shape shape;shape.Collider=11;shape.Type=GPhysics::ShapeType::TriangleMesh;
         shape.Mesh=&plane;shape.GeometryRevision=1;floor.Shapes={shape};

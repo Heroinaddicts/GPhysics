@@ -1,3 +1,4 @@
+#include "Backend.h"
 #include "MeshCooking.h"
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
@@ -50,7 +51,7 @@ JPH::Shape::ShapeResult CreateMeshShape(const MeshGeometry &geometry, bool conve
 }
 }
 namespace GPhysics {
-bool CookMeshGeometry(const MeshGeometry &input,bool convex,MeshGeometry &output,std::string &error) {
+bool Detail::JoltCookGeometry(const MeshGeometry &input,bool convex,MeshGeometry &output,std::string &error) {
     output={};error.clear();
     Detail::AcquireMeshBackend();
     struct Guard { ~Guard(){Detail::ReleaseMeshBackend();} } guard;

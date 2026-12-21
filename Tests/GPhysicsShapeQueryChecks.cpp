@@ -1,4 +1,4 @@
-#include "GPhysics.h"
+#include "TestBackend.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -25,7 +25,7 @@ void ShapesAndFiltering() {
     constexpr Vector3d segment{8, 0, 0};
     Check(!world.CastShape(query, segment, ~0u, false, hits, error) && !error.empty() && hits.empty(),
           "Uninitialized world must fail cleanly");
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     BodySettings body;
     body.Key = 1;
     body.Transform.Position = query.Transform.Position;
@@ -80,7 +80,7 @@ void ShapesAndFiltering() {
 void InitialContact() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     BodySettings body;
     body.Key = 1;
     body.Shapes.push_back(Shape{.Collider = 31});
@@ -115,7 +115,7 @@ void InitialContact() {
 void GrazingAndThinWalls() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     BodySettings obstacle;
     obstacle.Key = 1;
     obstacle.Shapes = {Shape{.Collider = 11}};
@@ -151,7 +151,7 @@ void OverlapAndLifetime() {
     std::vector<ShapeHit> hits;
     for (int i = 0; i < 3; ++i) {
         World world;
-        Check(world.Initialize(error), error);
+        Check(world.Initialize(error, nullptr, TestBackend), error);
         BodySettings body;
         body.Key = 7;
         body.Motion = MotionType::Dynamic;
@@ -189,7 +189,7 @@ void OverlapAndLifetime() {
 void StableOrderAndFilters() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     QueryShape query;
     query.Type = ShapeType::Sphere;
     query.Transform.Position = {100000.25, -2, 0};
@@ -227,7 +227,7 @@ void StableOrderAndFilters() {
 void RotatedOverlapAndMovingTarget() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     BodySettings body;
     body.Key = 17;
     body.Motion = MotionType::Kinematic;
@@ -265,7 +265,7 @@ void RotatedOverlapAndMovingTarget() {
 void TiltedTangentAndContact() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     BodySettings slope;
     slope.Key = 1;
     slope.Transform = {{.555, -.74, 0}, {0, 0, std::sqrt(.1f), std::sqrt(.9f)}};
@@ -297,7 +297,7 @@ void TiltedTangentAndContact() {
 void InvalidInputs() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     std::vector<ShapeHit> hits;
     auto reject = [&](QueryShape shape, Vector3d displacement = {}) {
         error.clear();
@@ -342,7 +342,7 @@ void InvalidInputs() {
 void TriangleSurface() {
     World world;
     std::string error;
-    Check(world.Initialize(error), error);
+    Check(world.Initialize(error, nullptr, TestBackend), error);
     const MeshGeometry mesh{{{-2, 0, -2}, {-2, 0, 2}, {2, 0, 2}, {2, 0, -2}}, {0, 1, 2, 0, 2, 3}};
     BodySettings body;
     body.Key = 1;
