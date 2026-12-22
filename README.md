@@ -51,9 +51,11 @@ fraction in [0, 1]. Multiply the **whole vector** by this fraction to obtain
 the allowed translation. A clear path or a zero displacement returns 1.
 The query leaves poses, velocities, sleep state and contact events unchanged.
 
-The cast uses the current centre of mass as the double-precision origin for
-Jolt's float narrow phase. It skips the source body and triggers on either
-side, and tests both collision masks per pair of compound leaves. A kinematic
+Jolt uses the current centre of mass as the double-precision origin for
+its float narrow phase. PhysX checks candidate leaves in local coordinates
+and handles tangential mesh contacts in [the query backend](PhysX/Queries.cpp).
+Both backends skip the source body and triggers on either
+side and test both collision masks per pair of compound leaves. A kinematic
 body can therefore query a static obstacle. At initial contact or overlap,
 only motion farther into the surface blocks the cast. Tangential and separating
 motion can still encounter a different obstacle later along the segment.
@@ -61,7 +63,8 @@ motion can still encounter a different obstacle later along the segment.
 Box, sphere, capsule and convex hull leaves can be swept. Triangle meshes
 can be targets only. A missing body, absent solid geometry, unsupported source,
 invalid displacement or invalid hit returns false with a diagnostic and a
-zero fraction. The standalone `GPhysics.Sweep` test covers these cases.
+zero fraction. The standalone `GPhysics.Sweep` (Jolt) and `GPhysics.Sweep.PhysX`
+tests cover these cases.
 
 ### Independent shape queries
 
@@ -173,7 +176,7 @@ checkout without it uses the toolchain's Debug flags.
 ```sh
 cmake -S . -B /tmp/gamesprout-gphysics -G Ninja -DGPHYSICS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/gamesprout-gphysics --parallel 10
-ctest --test-dir /tmp/gamesprout-gphysics --output-on-failure
+ctest --test-dir /tmp/gamesprout-gphysics --no-tests=error --output-on-failure
 ```
 
 For an offline build, pass `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT=<path>`

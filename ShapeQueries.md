@@ -37,6 +37,6 @@ PhysX 的网格扫掠在起点接触时可能给出位移反方向作为法线�
 
 GPhysics 拥有世界和碰撞几何，后端对象只在本层使用。Runtime 负责将公开几何和过滤条件转换为查询输入、关联场景对象以及交付最近或全部命中。场景同步与场景释放由 Runtime 联调验收。Foundation 和 GRHI 沿用现有职责，查询不依赖图形资源。Editor Module 与 Editor View 无需改动。如何使用命中由调用方决定。
 
-按 [README](README.md) 启用 `GPHYSICS_BUILD_TESTS`，先执行 `ctest --test-dir <build> -R GPhysics.ShapeQueries --output-on-failure`，再执行整个套件。多配置生成器需加 `-C Release`。
+按 [README](README.md) 启用 `GPHYSICS_BUILD_TESTS`，在构建目录中先执行 `ctest -R '^GPhysics\.ShapeQueries(\.PhysX)?$' --no-tests=error --output-on-failure`，再执行整个套件。多配置生成器需加 `-C Release`。双后端构建应分别列出 Jolt 的 `GPhysics.ShapeQueries` 与 PhysX 的 `GPhysics.ShapeQueries.PhysX`。
 
 [专项回归](Tests/GPhysicsShapeQueryChecks.cpp) 覆盖三种源与三种基础目标的中途擦边、向内偏移 1 毫米与后方 2 毫米薄墙，斜坡贴面和起始穿透阈值，远坐标、旋转复合体及共享网格，过滤、端点同分、非法输入清空、世界状态不变和反复释放。原有刚体扫掠由 [GPhysics.Sweep](Tests/GPhysicsSweepChecks.cpp) 单独覆盖。
