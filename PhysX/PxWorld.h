@@ -25,9 +25,16 @@ struct PxBody {
     WorldPose Start;
     std::vector<physx::PxShape *> Shapes;
     PxOwner<physx::PxRigidActor> Actor;
-    std::optional<WorldPose> Target;
-    float TargetSeconds = 0;
+    std::optional<KinematicTarget> Target;
     Vector3 Force{}, Torque{};
+
+    void CancelTarget() {
+        if (!Target)
+            return;
+        Target.reset();
+        Settings.LinearVelocity = {};
+        Settings.AngularVelocity = {};
+    }
 };
 struct MeshStore;
 struct Simulation;

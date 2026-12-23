@@ -230,10 +230,19 @@ struct Batch {
     Region *Target = nullptr;
 };
 
-WorldPose Advance(const PxBody &body, float dt) {
-    if (body.Target && body.TargetSeconds <= dt)
-        return *body.Target;
-    const auto &s = body.Settings;
+WorldPose Advance(PxBody &body, float dt) {
+    auto &s = body.Settings;
+    if (auto &target = body.Target) {
+        const double remaining = target->Duration - target->Elapsed;
+        target->Elapsed += dt;
+        if (remaining < dt) {
+            const float fraction = float(remaining / dt);
+            s.LinearVelocity = FromPx(ToPx(s.LinearVelocity) * fraction);
+            s.AngularVelocity = FromPx(ToPx(s.AngularVelocity) * fraction);
+        }
+        if (target->Complete())
+            return target->Pose;
+    }
     WorldPose next = s.Transform;
     next.Position.X += double(s.LinearVelocity.X)*dt;
     next.Position.Y += double(s.LinearVelocity.Y)*dt;
@@ -264,11 +273,6 @@ bool PositionActor(Region &region, PxBody &body, Vector3 gravity, float dt, std:
         const auto next = Advance(body, dt);
         actor.setKinematicTarget(Local(next, region.Base));
         s.Transform = next;
-        if (body.Target && (body.TargetSeconds -= dt) <= 0) {
-            body.Target.reset();
-            s.LinearVelocity = {};
-            s.AngularVelocity = {};
-        }
     } else {
         if (body.Force != Vector3{})
             actor.addForce(ToPx(body.Force));
@@ -288,6 +292,10 @@ bool Simulation::Step(PxWorld &world, float dt, std::vector<Contact> &events, st
     std::vector<Moving> moving;
     std::vector<std::pair<uint64_t, Bounds>> fixed;
     for (auto &[key, body] : world.Bodies) {
+        // Keep the arrival velocity observable until the next step. A new
+        // target replaces the timer and SetVelocity removes it altogether.
+        if (body.Target && body.Target->Complete())
+            body.CancelTarget();
         body.Start = body.Settings.Transform;
         const auto swept = MotionBounds(body, world.Gravity, dt);
         if (!swept.Min.isFinite() || !swept.Max.isFinite()) {

@@ -140,6 +140,102 @@ void CheckMotion(WorldPoint origin) {
     Near(kinematicError, 0, PointTolerance, "Kinematic endpoint error");
 }
 
+void CheckKinematicTargets() {
+    Fixture fixture;
+    const WorldPoint start{100000.0004, 2, -3};
+    const auto body = Body(1, MotionType::Kinematic, start);
+    fixture.Put(body);
+
+    // One unit of travel is one step at 1 m/s along X and 1.5 rad/s about Y.
+    const auto pose = [&](float units) -> WorldPose {
+        const float halfAngle = .75f * units * StepTime;
+        return {Offset(start, units * StepTime, 0, 0), {0, std::sin(halfAngle), 0, std::cos(halfAngle)}};
+    };
+    const auto target = [&](float units, float steps) {
+        Check(fixture.world.SetPose(1, pose(units), true, steps * StepTime), "Kinematic target rejected");
+    };
+    const auto step = [&] {
+        fixture.Step();
+        return fixture.State(1);
+    };
+    const auto verify = [&](const BodyState& state, float units, float speed) {
+        const auto expected = pose(units);
+        const auto& q = state.Transform.Rotation;
+        const auto v = state.LinearVelocity, w = state.AngularVelocity;
+        const float sign = q.W < 0 ? -1.f : 1.f;
+        Near(Distance(state.Transform.Position, expected.Position), 0, 1.e-6, "Kinematic position error");
+        Near(std::hypot(q.X, sign * q.Y - expected.Rotation.Y, q.Z), 0, 1.e-5, "Kinematic rotation error");
+        Near(sign * q.W, expected.Rotation.W, 1.e-5, "Kinematic rotation W");
+        Near(std::hypot(v.X - speed, v.Y, v.Z), 0, 1.e-5, "Kinematic linear velocity error");
+        Near(std::hypot(w.X, w.Y - 1.5f * speed, w.Z), 0, .001, "Kinematic angular velocity error");
+        if (!speed)
+            Check(v == Vector3{} && w == Vector3{}, "Idle kinematic velocity was not zero");
+    };
+
+    target(1, 1);
+    const auto arrival = step();
+    const auto idle = step();
+    std::cout << "Kinematic arrival vx/wy " << arrival.LinearVelocity.X << '/' << arrival.AngularVelocity.Y
+              << ", idle " << idle.LinearVelocity.X << '/' << idle.AngularVelocity.Y
+              << ", drift (m) " << idle.Transform.Position.X - arrival.Transform.Position.X << '\n';
+    verify(arrival, 1, 1);
+    verify(idle, 1, 0);
+
+    // The final partial interval covers only the remaining displacement.
+    fixture.Put(body);
+    target(1.5f, 1.5f);
+    verify(step(), 1, 1);
+    const auto terminal = step();
+    std::cout << "Kinematic partial arrival vx/wy " << terminal.LinearVelocity.X << '/'
+              << terminal.AngularVelocity.Y << ", travel (m) " << terminal.Transform.Position.X - start.X << '\n';
+    verify(terminal, 1.5f, .5f);
+    verify(step(), 1.5f, 0);
+
+    // Reverse immediately on arrival, then replace the completed command with
+    // a persistent velocity. Only an explicit stop should end that velocity.
+    fixture.Put(body);
+    target(1, 1);
+    verify(step(), 1, 1);
+    target(3, 2);
+    verify(step(), 2, 1);
+    verify(step(), 3, 1);
+    target(2, 1);
+    verify(step(), 2, -1);
+    Check(fixture.world.SetVelocity(1, {-1, 0, 0}, {0, -1.5f, 0}), "Kinematic drive rejected");
+    verify(step(), 1, -1);
+    verify(step(), 0, -1);
+    Check(fixture.world.SetVelocity(1, {}, {}), "Kinematic stop rejected");
+    verify(step(), 0, 0);
+
+    target(2, 2);
+    verify(step(), 1, 1);
+    Check(fixture.world.SetVelocity(1, {}, {}), "Cancellation rejected");
+    verify(step(), 1, 0);
+
+    // A teleport ends target motion. Reusing the key must not cancel the
+    // replacement's explicit velocity, even across another teleport.
+    target(2, 1);
+    verify(step(), 2, 1);
+    Check(fixture.world.SetPose(1, pose(0), false, 0), "Kinematic teleport rejected");
+    verify(step(), 0, 0);
+    target(1, 1);
+    verify(step(), 1, 1);
+    auto replacement = body;
+    replacement.LinearVelocity = {1, 0, 0};
+    replacement.AngularVelocity = {0, 1.5f, 0};
+    fixture.Put(replacement);
+    verify(step(), 1, 1);
+    Check(fixture.world.SetPose(1, pose(2), false, 0), "Driven teleport rejected");
+    verify(step(), 3, 1);
+
+    // A one-second target must not leak a residual drive into step 61.
+    fixture.Put(body);
+    target(60, 60);
+    for (unsigned i = 0; i < 59; ++i) fixture.Step();
+    verify(step(), 60, 1);
+    verify(step(), 60, 0);
+}
+
 void CheckCompound(WorldPoint origin) {
     Fixture fixture;
     const auto anchor = Offset(origin, -0.1255, 0.2495, -0.3755);
@@ -348,6 +444,7 @@ int main() {
     }};
     try {
         std::cout << std::setprecision(12);
+        CheckKinematicTargets();
         SimultaneousIslands();
         Landing baseline;
         for (std::size_t i = 0; i < offsets.size(); ++i) {

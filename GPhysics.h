@@ -192,7 +192,13 @@ class World {
     bool ContainsBody(uint64_t key) const;
     MeshCookStatistics GetMeshCookStatistics() const;
     bool GetBodyState(uint64_t key, BodyState &) const;
+    // On a movable kinematic body, true and a positive duration set a finite
+    // target. GetBodyState reports the arrival step's linear and angular
+    // velocities. Without another command the next step holds the pose at rest.
+    // A teleport cancels target motion but preserves an explicit velocity.
     bool SetPose(uint64_t key, const WorldPose &, bool kinematic, float deltaSeconds);
+    // Replaces any kinematic target. Explicit kinematic velocity persists
+    // until replaced, including an explicit stop with two zero vectors.
     bool SetVelocity(uint64_t key, Vector3 linear, Vector3 angular);
     bool AddForce(uint64_t key, Vector3 value, bool impulse);
     bool AddTorque(uint64_t key, Vector3 value, bool impulse);

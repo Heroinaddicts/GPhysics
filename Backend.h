@@ -32,6 +32,15 @@ template<class T> bool ValidPrimitive(const T &s, std::string &error) {
     return false;
 }
 
+struct KinematicTarget {
+    WorldPose Pose;
+    float Duration;
+    // Accumulate in double, then compare at the precision of the submitted
+    // duration. Repeated float subtraction can leave a spurious extra step.
+    double Elapsed = 0;
+    bool Complete() const { return static_cast<float>(Elapsed) >= Duration; }
+};
+
 struct NativeMesh {
     virtual ~NativeMesh() = default;
     virtual bool SupportsScale(Vector3) const = 0;

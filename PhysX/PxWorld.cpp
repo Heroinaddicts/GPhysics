@@ -247,14 +247,12 @@ bool PxWorld::SetPose(uint64_t key, const WorldPose &pose, bool kinematic, float
         if (!linear.isFinite() || !std::isfinite(angle/delta))
             return false;
         Velocity(body, linear, axis*(angle/delta));
-        if (s.Motion == MotionType::Kinematic) {
-            body.Target = pose;
-            body.TargetSeconds = delta;
-        }
+        if (s.Motion == MotionType::Kinematic)
+            body.Target = KinematicTarget{pose, delta};
     } else {
         Sim->Forget(body);
         s.Transform = pose;
-        body.Target.reset();
+        body.CancelTarget();
     }
     return true;
 }

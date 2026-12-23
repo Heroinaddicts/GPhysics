@@ -25,6 +25,12 @@ struct Simulation {
 
 [公共分派](Backend.cpp) 只查找编入的函数表。SDK 资源在选中的后端内按需创建。Jolt 保留原有双精度构建和生命周期计数。[PhysX 上下文](PhysX/PxWorld.cpp) 由世界、烹制作业和原生网格共同持有。最后一个持有者释放 SDK 后才允许下次创建。
 
+## 运动学目标与速度回读
+
+对允许运动的运动学刚体，`SetPose(key, pose, true, seconds)` 以正时长提交目标。每次成功步进后，`GetBodyState` 给出该步的世界空间线速度（米/秒）和角速度（弧度/秒）。到达目标的那一步仍可读到速度。若末段不足一步，速度按剩余位移和转角除以本步时长计算。下一步未收到新指令时，刚体停在目标处，两个速度都为零。
+
+连续提交目标从当前位姿继续。显式 `SetVelocity` 取代目标并持续驱动，传入两个零向量可以立即停止。传送会取消目标运动，保留显式速度。移除或替换刚体时旧目标随之失效。
+
 ## 网格和缓存
 
 - 使用同一个后端参数调用 `MeshArtifactFormat(backend)`、`CookMeshGeometry(input, convex, geometry, error, backend)`、`CookMeshArtifact(input, convex, bytes, error, backend)` 和 `CookedMesh::Restore(bytes, convex, error, backend)`。烹制不需要世界。格式号为 0 表示不存在该后端，不能用作可加载的缓存版本。
@@ -56,7 +62,7 @@ ctest --test-dir /tmp/gphysics-dual --output-on-failure
 
 分别换用独立构建目录并追加 `-DGPHYSICS_ENABLE_JOLT=OFF` 或 `-DGPHYSICS_ENABLE_PHYSX=OFF` 即可验收单后端。每个后端运行同一套八项测试，另有 [BackendSelection](Tests/GPhysicsBackendChecks.cpp) 覆盖默认值、不可用与非法枚举、并行烹制、产物互拒、缓存归属及释放。双后端共 17 项，单后端共 9 项。
 
-- [WorldPrecision](Tests/GPhysicsWorldPrecisionChecks.cpp) 覆盖原点和正负 10、100 公里处的接触、落体、休眠、唤醒和薄墙 CCD，还检查同一世界两组刚体跨原点移动、触发持续事件、远程射线和移除退出。
+- [WorldPrecision](Tests/GPhysicsWorldPrecisionChecks.cpp) 覆盖原点和正负 10、100 公里处的接触、落体、休眠、唤醒和薄墙 CCD，还检查同一世界两组刚体跨原点移动、触发持续事件、远程射线和移除退出。运动学用例检查到达与停稳两步的速度和位姿、非整步目标、连续反向、显式速度、传送和刚体替换。
 - [Sweep](Tests/GPhysicsSweepChecks.cpp) 覆盖实际刚体形状、斜坡切向、薄墙、网格接缝和同网格内的后续阻挡。
 - [SurfaceContacts](Tests/GPhysicsSurfaceChecks.cpp) 检查浅折角支撑、贴面法线、零距离墙面、跨地块高差、离开支撑后的下落、滑动停止、斜面静摩擦和五层刚体堆叠。通过几何关系构造 0.025 毫米和 0.125 毫米的边缘接触，分别验证初始重叠的筛除与保留。
 - [SharedMeshCooking](Tests/GPhysicsMeshCacheChecks.cpp) 检查指纹碰撞、预算、复合叶身份、网格恢复和世界替换。

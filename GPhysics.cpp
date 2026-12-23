@@ -189,6 +189,9 @@ struct JoltWorld::Impl final : public JPH::ContactListener {
     Detail::MeshShapeCache LocalMeshCache;
     Detail::MeshShapeCache &MeshCache;
     std::map<uint64_t, BodyRecord> Bodies;
+    // Jolt's MoveKinematic sets a persistent velocity. Track only finite
+    // targets so ordinary velocity-driven bodies need no per-step work.
+    std::map<JPH::BodyID, Detail::KinematicTarget> KinematicTargets;
     std::map<uint64_t, Shape> PrimitiveShapes;
     std::mutex EventMutex;
     std::vector<RawEvent> Pending;
@@ -499,6 +502,7 @@ void JoltWorld::RemoveBody(uint64_t key) {
     if (found == _Impl->Bodies.end())
         return;
     auto &api = _Impl->Physics.GetBodyInterface();
+    _Impl->KinematicTargets.erase(found->second.ID);
     api.RemoveBody(found->second.ID);
     api.DestroyBody(found->second.ID);
     for (const auto &shape : found->second.Settings.Shapes)
@@ -533,12 +537,17 @@ bool JoltWorld::SetPose(uint64_t key, const WorldPose &value, bool kinematic, fl
     if (found == _Impl->Bodies.end())
         return false;
     auto &api = _Impl->Physics.GetBodyInterface();
-    if (kinematic && deltaSeconds > 0 && found->second.Settings.AllowedDOFs != 0)
+    if (kinematic && deltaSeconds > 0 && found->second.Settings.AllowedDOFs != 0) {
+        if (found->second.Settings.Motion == MotionType::Kinematic)
+            _Impl->KinematicTargets.insert_or_assign(found->second.ID, Detail::KinematicTarget{value, deltaSeconds});
         api.MoveKinematic(found->second.ID, Position(value.Position), Rotation(value.Rotation),
                           deltaSeconds);
-    else
+    } else {
+        if (_Impl->KinematicTargets.erase(found->second.ID))
+            api.SetLinearAndAngularVelocity(found->second.ID, JPH::Vec3::sZero(), JPH::Vec3::sZero());
         api.SetPositionAndRotation(found->second.ID, Position(value.Position),
                                    Rotation(value.Rotation), JPH::EActivation::Activate);
+    }
     return true;
 }
 bool JoltWorld::SetVelocity(uint64_t key, Vector3 linear, Vector3 angular) {
@@ -551,6 +560,8 @@ bool JoltWorld::SetVelocity(uint64_t key, Vector3 linear, Vector3 angular) {
         linear = {};
         angular = {};
     }
+    if (found->second.Settings.Motion == MotionType::Kinematic)
+        _Impl->KinematicTargets.erase(found->second.ID);
     _Impl->Physics.GetBodyInterface().SetLinearAndAngularVelocity(found->second.ID, Vector(linear),
                                                                   Vector(angular));
     _Impl->Physics.GetBodyInterface().ActivateBody(found->second.ID);
@@ -600,6 +611,21 @@ bool JoltWorld::Step(float delta, std::vector<Contact> &events, std::string &err
     if (!_Impl || !std::isfinite(delta) || delta <= 0) {
         error = "Invalid physics time step";
         return false;
+    }
+    auto &api = _Impl->Physics.GetBodyInterface();
+    auto &targets = _Impl->KinematicTargets;
+    for (auto it = targets.begin(); it != targets.end();) {
+        auto &[id, target] = *it;
+        if (target.Complete()) {
+            api.SetLinearAndAngularVelocity(id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+            it = targets.erase(it);
+            continue;
+        }
+        target.Elapsed += delta;
+        // Cover the remaining distance in this step without overshooting.
+        if (target.Elapsed > target.Duration)
+            api.MoveKinematic(id, Position(target.Pose.Position), Rotation(target.Pose.Rotation), delta);
+        ++it;
     }
     _Impl->Overflow = false;
     const auto status = _Impl->Physics.Update(delta, 1, &_Impl->Temporary, &_Impl->Jobs);
