@@ -41,6 +41,10 @@ The acceptance limits are 0.1 mm for short static rays and 1 cm for 10 km and
 must itself preserve the required detail.
 PhysX clips each query in double against the bounds of each candidate leaf,
 then casts in a frame centred on the target. Scene origins do not limit queries.
+Raycasts, shape casts and body sweeps share a per-world cache of leaf bounds.
+The first query after a step or a moving body teleport refreshes moving leaves.
+Adding, replacing or removing bodies and teleporting static bodies invalidate
+the full cache.
 
 ### Translational body sweeps
 
@@ -83,7 +87,11 @@ only owns bodies, collision shapes and value contacts. Shape user data preserves
 the Runtime's per-Collider mapping through compound bodies. Contact manifold
 reduction is disabled in Jolt to preserve distinct Collider material/Trigger identities.
 Jolt worker callbacks collect values under a multi-producer queue lock. PhysX
-collects per-shape contact manifolds at result fetch, including sensors. Runtime
+collects per-shape contact manifolds at result fetch, including sensors. A
+PhysX world shares immutable materials with identical coefficients and combine
+modes across shapes. Each shape keeps its own filter and collider identity.
+The world retains contact values independently of each regional scene, so
+removing a region preserves the final exit event. Runtime
 subscribers are invoked only after `World::Step` returns.
 
 PhysX uses the temporal Gauss-Seidel solver (TGS) with static friction enabled.
@@ -193,7 +201,15 @@ at the origin and at 10 km and 100 km offsets.
 compound leaves, filters and segment boundaries.
 `GPhysics.SurfaceContacts` checks shared edges, small changes of grade,
 wall normals, sliding stops, resting inclines, drops and stack stability.
-The suite contains 17 checks with both backends or 9 with one backend.
+`GPhysics.Regions` checks contacts and queries across multiple regions,
+including kinematic triggers with no dynamic body present. Run
+`Tests/GPhysicsRegionChecksPhysX --benchmark` or
+`Tests/GPhysicsRegionChecks --benchmark` (Jolt) from the build directory for
+an optional [500-body timing comparison](Backends.md#可选的多区域耗时对照).
+Use `--terrain` on the same executables for layered capsule pairs on triangle
+meshes with static obstacles. The six cases measure stable ground contact,
+cell crossings and in-place replacement with one or six collision layers.
+The suite contains 19 checks with both backends or 10 with one backend.
 
 See upstream [license](https://github.com/jrouwe/JoltPhysics/blob/v5.6.0/LICENSE)
 and [architecture](https://jrouwe.github.io/JoltPhysics/) for engine constraints.

@@ -31,7 +31,7 @@ struct Leaf {
 
 Leaf Attached(const PxBody &body, size_t index) {
     const auto &pose = body.Settings.Transform;
-    const auto &shape = *body.Shapes[index];
+    const auto &shape = *body.Shapes[index].Shape;
     const auto local = shape.getLocalPose();
     const auto q = ToPx(pose.Rotation);
     const auto offset = PxQuatd(q.x, q.y, q.z, q.w).getNormalized().rotate(Wide(local.p));
@@ -71,6 +71,27 @@ struct Segment {
     }
 };
 
+constexpr double ClipPadding = .01;
+
+// Keep the broad test in the leaf's translated frame, exactly like Clip.
+// Adding the extents to a very large world coordinate can lose a thin leaf.
+struct QueryRange {
+    PxVec3d Min, Max, SourceMin, SourceMax;
+
+    QueryRange(PxVec3d origin, const Segment &line, const Leaf *source = nullptr)
+        : Min(origin.minimum(origin + line.Delta)), Max(origin.maximum(origin + line.Delta)),
+          SourceMin(source ? Wide(source->Bounds.minimum) : PxVec3d(PxZero)),
+          SourceMax(source ? Wide(source->Bounds.maximum) : PxVec3d(PxZero)) {}
+
+    bool Touches(const QueryBounds &target) const {
+        for (unsigned i = 0; i < 3; ++i)
+            if (Max[i] - target.Center[i] < target.Box.minimum[i] - SourceMax[i] - ClipPadding ||
+                Min[i] - target.Center[i] > target.Box.maximum[i] - SourceMin[i] + ClipPadding)
+                return false;
+        return true;
+    }
+};
+
 // Clip the line against a single leaf's expanded bounds, never the compound
 // root. Even if a start at 1e20 m rounds both faces to the same distance,
 // the local endpoints retain the face coordinates and the gap between them.
@@ -86,15 +107,12 @@ struct Interval {
             high -= Wide(source->Bounds.minimum);
         }
         // Leave a small run-up to avoid starting on the contact boundary.
-        const PxVec3d pad(.01);
+        const PxVec3d pad(ClipPadding);
         low -= pad;
         high += pad;
         const unsigned axis = line.Axis;
         auto anchor = origin - target.Center;
         const auto end = origin + line.Delta - target.Center;
-        for (unsigned i = 0; i < 3; ++i)
-            if (std::max(anchor[i], end[i]) < low[i] || std::min(anchor[i], end[i]) > high[i])
-                return false;
         double enter = 0, leave = 0, initial = 0;
         if (line.Length > 0) {
             const double coordinate = target.Center[axis];
@@ -510,6 +528,33 @@ Result Cast(const Leaf &source, const Leaf &target, const Segment &line, bool re
 }
 } // namespace
 
+// Preserve body/leaf order, including for equal hits and the first error.
+// A world with no queries never builds the cache. Structural edits clear it
+// before releasing a body. Steps only invalidate the moving entries.
+const std::vector<QueryBounds> &PxWorld::QueryLeaves() const {
+    if (Leaves.empty()) {
+        MovingLeaves.clear();
+        Leaves.reserve(Bodies.size());
+        for (const auto &[key, body] : Bodies) {
+            for (size_t i = 0; i < body.Shapes.size(); ++i) {
+                const auto leaf = Attached(body, i);
+                if (body.Settings.Motion != MotionType::Static)
+                    MovingLeaves.push_back(Leaves.size());
+                Leaves.push_back({leaf.Center, leaf.Bounds, &body, i});
+            }
+        }
+    } else if (RefreshMoving) {
+        for (auto index : MovingLeaves) {
+            auto &entry = Leaves[index];
+            const auto leaf = Attached(*entry.Body, entry.Index);
+            entry.Center = leaf.Center;
+            entry.Box = leaf.Bounds;
+        }
+    }
+    RefreshMoving = false;
+    return Leaves;
+}
+
 bool PxWorld::Sweep(uint64_t key, Vector3d displacement, double &safeFraction, std::string &error) const {
     safeFraction = 0;
     error.clear();
@@ -534,22 +579,21 @@ bool PxWorld::Sweep(uint64_t key, Vector3d displacement, double &safeFraction, s
         if (line.Length == 0 || nearest == 0)
             continue;
         const auto source = Attached(sourceBody, i);
-        for (const auto &[targetKey, body] : Bodies) {
-            if (targetKey == key)
+        const QueryRange range(source.Center, line, &source);
+        for (const auto &entry : QueryLeaves()) {
+            if (entry.Body == &sourceBody || !range.Touches(entry))
                 continue;
-            for (size_t j = 0; j < body.Shapes.size(); ++j) {
-                const auto &to = body.Settings.Shapes[j];
-                if (to.Trigger || !(from.Mask & (1u << to.Layer)) || !(to.Mask & (1u << from.Layer)))
-                    continue;
-                ShapeHit hit;
-                const auto result = Cast(source, Attached(body, j), line, false, hit);
-                if (result == Result::Invalid) {
-                    error = "PhysX Sweep received an invalid contact";
-                    return false;
-                }
-                if (result == Result::Hit)
-                    nearest = std::min(nearest, hit.Fraction);
+            const auto &to = entry.Body->Settings.Shapes[entry.Index];
+            if (to.Trigger || !(from.Mask & (1u << to.Layer)) || !(to.Mask & (1u << from.Layer)))
+                continue;
+            ShapeHit hit;
+            const auto result = Cast(source, Attached(*entry.Body, entry.Index), line, false, hit);
+            if (result == Result::Invalid) {
+                error = "PhysX Sweep received an invalid contact";
+                return false;
             }
+            if (result == Result::Hit)
+                nearest = std::min(nearest, hit.Fraction);
         }
     }
     if (!solid) {
@@ -584,22 +628,23 @@ bool PxWorld::CastShape(const QueryShape &shape, Vector3d displacement, uint32_t
         geometry.storeAny(PxSphereGeometry(shape.Radius));
     const Leaf source(geometry.any(), origin, rotation);
     const Filter filter{mask, triggers, ignoredColliders};
-    for (const auto &[key, body] : Bodies) {
-        for (size_t i = 0; i < body.Shapes.size(); ++i) {
-            const auto &shapeInfo = body.Settings.Shapes[i];
-            if (!filter.Accept(shapeInfo))
-                continue;
-            ShapeHit hit;
-            hit.Collider = shapeInfo.Collider;
-            const auto result = Cast(source, Attached(body, i), line, true, hit);
-            if (result == Result::Invalid) {
-                error = "PhysX CastShape could not resolve the contact for collider " + std::to_string(hit.Collider);
-                hits.clear();
-                return false;
-            }
-            if (result == Result::Hit)
-                hits.push_back(hit);
+    const QueryRange range(origin, line, &source);
+    for (const auto &entry : QueryLeaves()) {
+        if (!range.Touches(entry))
+            continue;
+        const auto &shapeInfo = entry.Body->Settings.Shapes[entry.Index];
+        if (!filter.Accept(shapeInfo))
+            continue;
+        ShapeHit hit;
+        hit.Collider = shapeInfo.Collider;
+        const auto result = Cast(source, Attached(*entry.Body, entry.Index), line, true, hit);
+        if (result == Result::Invalid) {
+            error = "PhysX CastShape could not resolve the contact for collider " + std::to_string(hit.Collider);
+            hits.clear();
+            return false;
         }
+        if (result == Result::Hit)
+            hits.push_back(hit);
     }
     std::sort(hits.begin(), hits.end(), [](const ShapeHit &a, const ShapeHit &b) {
         if (a.Fraction != b.Fraction)
@@ -626,28 +671,29 @@ bool PxWorld::Raycast(WorldPoint origin, Vector3d displacement, uint32_t mask, b
     const Filter filter{mask, triggers, ignoredColliders};
     const auto direction = Narrow(line.Unit);
     double nearest = std::numeric_limits<double>::infinity();
-    for (const auto &[key, body] : Bodies) {
-        for (size_t i = 0; i < body.Shapes.size(); ++i) {
-            const auto &shape = body.Settings.Shapes[i];
-            if (!filter.Accept(shape))
-                continue;
-            const auto target = Attached(body, i);
-            Interval interval;
-            if (!interval.Clip(from, line, target))
-                continue;
-            PxGeomRaycastHit ray;
-            if (!PxGeometryQuery::raycast(Narrow(interval.Start), direction, target.Geometry, target.Pose,
-                                          interval.Length, PxHitFlag::eDEFAULT, 1, &ray))
-                continue;
-            const auto point = target.Center + (interval.Start + line.Unit * double(ray.distance));
-            const double order = line.Unit[line.Axis] < 0 ? -point[line.Axis] : point[line.Axis];
-            if (!point.isFinite() || !ray.normal.isFinite() || order > nearest ||
-                (order == nearest && hit.Collider <= shape.Collider))
-                continue;
-            nearest = order;
-            const double distance = std::clamp(interval.Offset + ray.distance, 0., line.Length);
-            hit = {shape.Collider, distance / line.Length, distance, Point(point), FromPx(ray.normal)};
-        }
+    const QueryRange range(from, line);
+    for (const auto &entry : QueryLeaves()) {
+        if (!range.Touches(entry))
+            continue;
+        const auto &shape = entry.Body->Settings.Shapes[entry.Index];
+        if (!filter.Accept(shape))
+            continue;
+        const auto target = Attached(*entry.Body, entry.Index);
+        Interval interval;
+        if (!interval.Clip(from, line, target))
+            continue;
+        PxGeomRaycastHit ray;
+        if (!PxGeometryQuery::raycast(Narrow(interval.Start), direction, target.Geometry, target.Pose,
+                                      interval.Length, PxHitFlag::eDEFAULT, 1, &ray))
+            continue;
+        const auto point = target.Center + (interval.Start + line.Unit * double(ray.distance));
+        const double order = line.Unit[line.Axis] < 0 ? -point[line.Axis] : point[line.Axis];
+        if (!point.isFinite() || !ray.normal.isFinite() || order > nearest ||
+            (order == nearest && hit.Collider <= shape.Collider))
+            continue;
+        nearest = order;
+        const double distance = std::clamp(interval.Offset + ray.distance, 0., line.Length);
+        hit = {shape.Collider, distance / line.Length, distance, Point(point), FromPx(ray.normal)};
     }
     return hit.Collider != 0;
 }

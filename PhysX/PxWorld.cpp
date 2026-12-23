@@ -68,7 +68,31 @@ PxWorld::~PxWorld() {
 }
 
 namespace {
-bool Attach(PxPhysics &sdk, MeshStore &cache, PxBody &body, Shape &leaf, std::string &error) {
+// PhysX propagates every material to every scene, even if a given region
+// never uses it. Share immutable values, never collider or shape identity.
+std::shared_ptr<PxMaterial> AcquireMaterial(PxWorld &world, const Material &surface) {
+    const MaterialKey key{surface.Friction, surface.Restitution, surface.FrictionCombine, surface.RestitutionCombine};
+    if (auto it = world.Materials.find(key); it != world.Materials.end())
+        return it->second.lock();
+
+    // Keep PhysX's float multiply combine and intermediate impulses finite.
+    const float friction = std::min(surface.Friction, 1.e8f);
+    auto *native = Physics(*world.Context).createMaterial(friction, friction, surface.Restitution);
+    if (!native)
+        return {};
+    native->setFrictionCombineMode(static_cast<PxCombineMode::Enum>(surface.FrictionCombine));
+    native->setRestitutionCombineMode(static_cast<PxCombineMode::Enum>(surface.RestitutionCombine));
+    // Only attached shapes hold strong references. Failed registration and
+    // removal of the last user also retire the lookup entry.
+    std::shared_ptr<PxMaterial> material(native, [&world, key](PxMaterial *value) {
+        world.Materials.erase(key);
+        value->release();
+    });
+    world.Materials.emplace(key, material);
+    return material;
+}
+
+bool Attach(PxWorld &world, PxBody &body, Shape &leaf, std::string &error) {
     PxGeometryHolder geometry;
     PxTransform local(ToPx(leaf.LocalPose.Position), ToPx(leaf.LocalPose.Rotation));
     std::shared_ptr<const NativeMesh> cooked;
@@ -94,7 +118,7 @@ bool Attach(PxPhysics &sdk, MeshStore &cache, PxBody &body, Shape &leaf, std::st
         if (native)
             scale = leaf.MeshScale;
         else {
-            cooked = cache.Cook(*leaf.Mesh, convex, error);
+            cooked = world.Cache->Cook(*leaf.Mesh, convex, error);
             native = cooked.get();
             if (!native)
                 return false;
@@ -111,18 +135,12 @@ bool Attach(PxPhysics &sdk, MeshStore &cache, PxBody &body, Shape &leaf, std::st
         break;
     }
     }
-    // Keep PhysX's float multiply combine finite, including the solver's
-    // intermediate friction impulses.
-    const auto &surface = leaf.Surface;
-    const float friction = std::min(surface.Friction, 1.e8f);
-    PxOwner<PxMaterial> material(sdk.createMaterial(friction, friction, surface.Restitution));
+    auto material = AcquireMaterial(world, leaf.Surface);
     if (!material) {
         error = "PhysX cannot create a material";
         return false;
     }
-    material->setFrictionCombineMode(static_cast<PxCombineMode::Enum>(surface.FrictionCombine));
-    material->setRestitutionCombineMode(static_cast<PxCombineMode::Enum>(surface.RestitutionCombine));
-    PxOwner<PxShape> shape(sdk.createShape(geometry.any(), *material, false, PxShapeFlag::eSIMULATION_SHAPE));
+    PxOwner<PxShape> shape(Physics(*world.Context).createShape(geometry.any(), *material, false, PxShapeFlag::eSIMULATION_SHAPE));
     if (!shape) {
         error = "PhysX cannot create the requested collider";
         return false;
@@ -137,7 +155,7 @@ bool Attach(PxPhysics &sdk, MeshStore &cache, PxBody &body, Shape &leaf, std::st
         error = "PhysX cannot attach collider to body";
         return false;
     }
-    body.Shapes.push_back(shape.get());
+    body.Shapes.push_back({shape.get(), std::move(material)});
     leaf.Mesh = nullptr;
     leaf.PreparedMesh = nullptr;
     return true;
@@ -159,6 +177,11 @@ void Velocity(PxBody &body, PxVec3 linear, PxVec3 angular) {
 }
 } // namespace
 
+void PxWorld::InvalidateBodies(MotionType motion) {
+    Sim->InvalidateBodies(motion);
+    Leaves.clear();
+}
+
 bool PxWorld::PutBody(const BodySettings &settings, std::string &error) {
     auto &sdk = Physics(*Context);
     PxBody body;
@@ -176,7 +199,7 @@ bool PxWorld::PutBody(const BodySettings &settings, std::string &error) {
     if (!fixed && driven)
         static_cast<PxRigidDynamic &>(*body.Actor).setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
     for (auto &leaf : body.Settings.Shapes)
-        if (!Attach(sdk, *Cache, body, leaf, error))
+        if (!Attach(*this, body, leaf, error))
             return false;
     if (!fixed) {
         auto &actor = static_cast<PxRigidDynamic &>(*body.Actor);
@@ -203,6 +226,7 @@ bool PxWorld::PutBody(const BodySettings &settings, std::string &error) {
     }
     RemoveBody(settings.Key);
     Bodies.emplace(settings.Key, std::move(body));
+    InvalidateBodies(settings.Motion);
     return true;
 }
 
@@ -210,6 +234,7 @@ void PxWorld::RemoveBody(uint64_t key) {
     auto it = Bodies.find(key);
     if (it != Bodies.end()) {
         Sim->Forget(it->second);
+        InvalidateBodies(it->second.Settings.Motion);
         Bodies.erase(it);
     }
 }
@@ -253,6 +278,10 @@ bool PxWorld::SetPose(uint64_t key, const WorldPose &pose, bool kinematic, float
         Sim->Forget(body);
         s.Transform = pose;
         body.CancelTarget();
+        if (s.Motion == MotionType::Static)
+            InvalidateBodies(s.Motion);
+        else
+            RefreshMoving = true;
     }
     return true;
 }
@@ -302,6 +331,7 @@ bool PxWorld::AddTorque(uint64_t key, Vector3 value, bool impulse) {
 void PxWorld::SetGravity(Vector3 value) { Gravity = value; }
 
 bool PxWorld::Step(float delta, std::vector<Contact> &events, std::string &error) {
+    RefreshMoving = true;
     return Sim->Step(*this, delta, events, error);
 }
 } // namespace GPhysics::Detail

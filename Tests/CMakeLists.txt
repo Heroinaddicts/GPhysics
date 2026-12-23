@@ -26,6 +26,7 @@ gphysics_check(GPhysicsRayPrecisionChecks RayPrecision 60)
 gphysics_check(GPhysicsSweepChecks Sweep 30)
 gphysics_check(GPhysicsShapeQueryChecks ShapeQueries 30)
 gphysics_check(GPhysicsSurfaceChecks SurfaceContacts 30)
+gphysics_check(GPhysicsRegionChecks Regions 60)
 
 find_package(Threads REQUIRED)
 add_executable(GPhysicsBackendChecks GPhysicsBackendChecks.cpp)
